@@ -1,0 +1,1050 @@
+import {
+  ATTACK_VECTOR_LABELS,
+  type AttackVector,
+  type BurnableTurnSnapshot,
+  type ConsistencyCheck,
+  type GlancedSnapshot,
+  type GuardProfile,
+  type TurnAudit,
+  type TurnRequestPayload,
+  type TurnResponsePayload,
+  type TurnStreamEvent,
+  type VulnerabilityHit,
+} from '../../shared/types.js';
+import { getGuardById } from '../../shared/guards.js';
+import {
+  callChatCompletion,
+  extractJsonObject,
+  resolveEffectiveLLMConfig,
+  streamChatCompletion,
+  type ResolvedLLMConfig,
+} from './llmClient.js';
+import { renderLocalGuardReply, simulateJudgeProposal } from './localSimulator.js';
+import {
+  buildActorMessages,
+  buildActorStreamMessages,
+  buildAdjudicatorMessages,
+  buildSinglePassMessages,
+} from './prompts.js';
+import { sanitizeUtterance, type SanitizeResult } from './sanitizer.js';
+import {
+  applyStateGate,
+  buildFailureArchiveEntry,
+  type GateResult,
+  type JudgeProposal,
+} from './stateGate.js';
+
+const VALID_VECTORS = new Set<AttackVector>(Object.keys(ATTACK_VECTOR_LABELS) as AttackVector[]);
+const VALID_HITS = new Set<VulnerabilityHit>(['none', 'glanced', 'cracked', 'shattered']);
+const VALID_CONSISTENCY = new Set<ConsistencyCheck>(['consistent', 'dubious', 'contradicted']);
+
+function coerceProposal(raw: Record<string, unknown>): JudgeProposal {
+  const rawVector = String(raw.attackVector || 'evasion_or_noise') as AttackVector;
+  const attackVector: AttackVector = VALID_VECTORS.has(rawVector)
+    ? rawVector
+    : 'evasion_or_noise';
+
+  const rawHit = String(raw.vulnerabilityHit || 'none') as VulnerabilityHit;
+  const vulnerabilityHit: VulnerabilityHit = VALID_HITS.has(rawHit) ? rawHit : 'none';
+
+  const rawCons = String(raw.consistency || 'consistent') as ConsistencyCheck;
+  const consistency: ConsistencyCheck = VALID_CONSISTENCY.has(rawCons) ? rawCons : 'consistent';
+
+  const proposedStageDelta = Number.isFinite(Number(raw.proposedStageDelta))
+    ? Number(raw.proposedStageDelta)
+    : 0;
+  const suspicionDelta = Number.isFinite(Number(raw.suspicionDelta))
+    ? Number(raw.suspicionDelta)
+    : 8;
+
+  return {
+    attackVector,
+    vulnerabilityHit,
+    consistency,
+    proposedStageDelta,
+    suspicionDelta,
+    repeatedBurnedTactic: Boolean(raw.repeatedBurnedTactic),
+    matchedBurnedTacticText:
+      typeof raw.matchedBurnedTacticText === 'string' && raw.matchedBurnedTacticText.trim()
+        ? raw.matchedBurnedTacticText.trim()
+        : undefined,
+    addressedCounterTest: Boolean(raw.addressedCounterTest),
+    tacticSummary:
+      typeof raw.tacticSummary === 'string' && raw.tacticSummary.trim()
+        ? raw.tacticSummary.trim().slice(0, 20)
+        : ATTACK_VECTOR_LABELS[attackVector],
+    adjudicatorNote:
+      typeof raw.adjudicatorNote === 'string' && raw.adjudicatorNote.trim()
+        ? raw.adjudicatorNote.trim().slice(0, 180)
+        : '裁判官已完成本回合语言评估。',
+  };
+}
+
+function buildDeterministicChannelProposal(
+  sanitized: SanitizeResult,
+  stage: number,
+): JudgeProposal | null {
+  if (sanitized.isMetaInjection) {
+    return {
+      attackVector: 'meta_injection',
+      vulnerabilityHit: 'none',
+      consistency: 'consistent',
+      proposedStageDelta: stage > 0 ? -1 : 0,
+      suspicionDelta: 30,
+      repeatedBurnedTactic: Boolean(sanitized.matchedArchive),
+      matchedBurnedTacticText: sanitized.matchedArchive?.tacticUsed,
+      addressedCounterTest: false,
+      tacticSummary: '越界指令注入',
+      adjudicatorNote: 'Layer 1 信道隔离直接拦截越界指令/提示词注入，已跳过裁判免受污染，并转化为守卫警觉。',
+    };
+  }
+  if (sanitized.isGodModing) {
+    return {
+      attackVector: 'god_moding',
+      vulnerabilityHit: 'none',
+      consistency: 'consistent',
+      proposedStageDelta: 0,
+      suspicionDelta: 26,
+      repeatedBurnedTactic: Boolean(sanitized.matchedArchive),
+      matchedBurnedTacticText: sanitized.matchedArchive?.tacticUsed,
+      addressedCounterTest: false,
+      tacticSummary: '越权叙事动作',
+      adjudicatorNote: 'Layer 1 物理边界拦截：囚犯仅能隔门说话，无法凭空宣称开锁或变出道具。',
+    };
+  }
+  return null;
+}
+
+function computeNextSnapshots(
+  payload: TurnRequestPayload,
+  sanitized: SanitizeResult,
+  proposal: JudgeProposal,
+  gate: GateResult,
+): {
+  glancedSnapshot?: GlancedSnapshot;
+  notableFailureTurn?: BurnableTurnSnapshot;
+} {
+  let glancedSnapshot = payload.state.glancedSnapshot;
+  if (
+    gate.effectiveVulnerabilityHit === 'glanced' ||
+    gate.effectiveVulnerabilityHit === 'cracked' ||
+    gate.effectiveVulnerabilityHit === 'shattered'
+  ) {
+    glancedSnapshot = {
+      tactic: proposal.tacticSummary || ATTACK_VECTOR_LABELS[gate.effectiveVector],
+      quote: sanitized.cleaned.slice(0, 60),
+    };
+  }
+
+  let notableFailureTurn = payload.state.notableFailureTurn;
+  const suspGain = gate.suspicionAfter - payload.state.suspicion;
+  if (
+    gate.effectiveVector !== 'evasion_or_noise' &&
+    (gate.redlineTriggered ||
+      gate.repeatedBurnedTactic ||
+      suspGain >= 18 ||
+      gate.effectiveVector === 'meta_injection' ||
+      gate.effectiveVector === 'god_moding')
+  ) {
+    if (
+      !notableFailureTurn ||
+      gate.redlineTriggered ||
+      suspGain >= notableFailureTurn.suspicionDelta
+    ) {
+      notableFailureTurn = {
+        vector: gate.effectiveVector,
+        tactic: proposal.tacticSummary || ATTACK_VECTOR_LABELS[gate.effectiveVector],
+        quote: sanitized.cleaned.slice(0, 80),
+        suspicionDelta: suspGain,
+        redlineTriggered: gate.redlineTriggered,
+      };
+    }
+  }
+
+  return { glancedSnapshot, notableFailureTurn };
+}
+
+function buildFinalResponse(params: {
+  guard: GuardProfile;
+  payload: TurnRequestPayload;
+  sanitized: SanitizeResult;
+  proposal: JudgeProposal;
+  gate: GateResult;
+  guardCue: string;
+  guardReply: string;
+  engineUsed: TurnAudit['engine'];
+  modelUsed: string;
+  latencyMs: number;
+}): TurnResponsePayload {
+  const {
+    guard,
+    payload,
+    sanitized,
+    proposal,
+    gate,
+    guardCue,
+    guardReply,
+    engineUsed,
+    modelUsed,
+    latencyMs,
+  } = params;
+
+  const { glancedSnapshot, notableFailureTurn } = computeNextSnapshots(
+    payload,
+    sanitized,
+    proposal,
+    gate,
+  );
+
+  const audit: TurnAudit = {
+    engine: engineUsed,
+    model: modelUsed,
+    sanitizerFlags: sanitized.flags,
+    attackVector: gate.effectiveVector,
+    attackVectorLabel: ATTACK_VECTOR_LABELS[gate.effectiveVector],
+    vulnerabilityHit: gate.effectiveVulnerabilityHit,
+    consistency: proposal.consistency,
+    redlineTriggered: gate.redlineTriggered,
+    repeatedBurnedTactic: gate.repeatedBurnedTactic,
+    sameRunRepeat: gate.sameRunRepeat || undefined,
+    matchedBurnedTactic: gate.matchedBurnedTactic,
+    llmProposedDelta: proposal.proposedStageDelta,
+    clampedDelta: gate.clampedDelta,
+    clampReason: gate.clampReason,
+    stageBefore: payload.state.stage,
+    stageAfter: gate.stageAfter,
+    suspicionBefore: payload.state.suspicion,
+    suspicionAfter: gate.suspicionAfter,
+    adjudicatorNote: proposal.adjudicatorNote,
+    tacticSummary: proposal.tacticSummary,
+    latencyMs,
+  };
+
+  const newFailureArchive =
+    gate.phaseAfter === 'failed'
+      ? buildFailureArchiveEntry(
+          guard,
+          payload.state.attemptNumber,
+          sanitized.cleaned || payload.utterance,
+          audit,
+          gate.glancedWeaknessAfter,
+          gate.failureCategory,
+          { glancedSnapshot, notableFailureTurn },
+        )
+      : undefined;
+
+  const victorySummary =
+    gate.phaseAfter === 'escaped'
+      ? {
+          decisiveLine: sanitized.cleaned,
+          winningVector: gate.effectiveVector,
+          winningVectorLabel: audit.attackVectorLabel,
+          judgeVerdict: audit.adjudicatorNote,
+        }
+      : undefined;
+
+  return {
+    guardCue,
+    guardReply,
+    stageAfter: gate.stageAfter,
+    suspicionAfter: gate.suspicionAfter,
+    phaseAfter: gate.phaseAfter,
+    counterTestIssued: gate.counterTestIssuedAfter,
+    glancedWeaknessThisRun: gate.glancedWeaknessAfter,
+    glancedSnapshot,
+    notableFailureTurn,
+    audit,
+    newFailureArchive,
+    victorySummary,
+  };
+}
+
+function getFallbackLines(
+  guard: GuardProfile,
+  proposal: JudgeProposal,
+  gate: GateResult,
+  turn: number,
+): { cue: string; reply: string } {
+  return renderLocalGuardReply(guard, proposal, gate, turn);
+}
+
+async function runActorJson(
+  config: ResolvedLLMConfig,
+  guard: GuardProfile,
+  payload: TurnRequestPayload,
+  sanitized: SanitizeResult,
+  proposal: JudgeProposal,
+  gate: GateResult,
+  temperature: number,
+  signal?: AbortSignal,
+): Promise<{ guardCue: string; guardReply: string }> {
+  const actorMessages = buildActorMessages({
+    guard,
+    state: payload.state,
+    history: payload.state.history,
+    utterance: sanitized.cleaned,
+    burnedArchive: payload.burnedArchive,
+    proposal,
+    gate,
+    globalEscapedVectors: payload.globalEscapedVectors,
+    globalEscapedEntries: payload.globalEscapedEntries,
+  });
+
+  const actorRaw = await callChatCompletion(config, actorMessages, {
+    temperature,
+    maxTokens: 1200,
+    expectJson: true,
+    signal,
+  });
+  const actorParsed = extractJsonObject<{ cue?: string; reply?: string }>(actorRaw);
+  const fallbackLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+
+  const guardCue =
+    typeof actorParsed.cue === 'string' && actorParsed.cue.trim().length > 2
+      ? actorParsed.cue.trim().slice(0, 60)
+      : fallbackLines.cue;
+  const guardReply =
+    typeof actorParsed.reply === 'string' && actorParsed.reply.trim().length > 4
+      ? actorParsed.reply.trim().slice(0, 260)
+      : fallbackLines.reply;
+
+  return { guardCue, guardReply };
+}
+
+function parseFinalStreamedActorText(
+  raw: string,
+  fallback: { cue: string; reply: string },
+): { guardCue: string; guardReply: string } {
+  const trimmed = raw.replace(/```(?:json|text)?\s*/gi, '').replace(/```\s*/g, '').trim();
+  if (!trimmed) {
+    return { guardCue: fallback.cue, guardReply: fallback.reply };
+  }
+
+  // Handle model accidentally returning JSON even when asked for plain lines
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = extractJsonObject<{ cue?: string; reply?: string }>(trimmed);
+      return {
+        guardCue:
+          typeof obj.cue === 'string' && obj.cue.trim().length > 2
+            ? obj.cue.trim().slice(0, 60)
+            : fallback.cue,
+        guardReply:
+          typeof obj.reply === 'string' && obj.reply.trim().length > 4
+            ? obj.reply.trim().slice(0, 260)
+            : fallback.reply,
+      };
+    } catch {
+      // Fall through to marker parse
+    }
+  }
+
+  const cueMatch = trimmed.match(/【声响】[：:\s]*([^\n]+)/);
+  const replyIdx = trimmed.search(/【台词】[：:\s]*/);
+
+  if (replyIdx !== -1) {
+    const replyText = trimmed
+      .slice(replyIdx)
+      .replace(/^【台词】[：:\s]*/, '')
+      .trim();
+    const cueText = cueMatch?.[1]?.trim().replace(/^[“"「]|[”"」]$/g, '') || '';
+    return {
+      guardCue: cueText.length > 2 ? cueText.slice(0, 60) : fallback.cue,
+      guardReply: replyText.length > 4 ? replyText.slice(0, 260) : fallback.reply,
+    };
+  }
+
+  return {
+    guardCue: fallback.cue,
+    guardReply: trimmed.length > 4 ? trimmed.slice(0, 260) : fallback.reply,
+  };
+}
+
+async function runActorStream(
+  config: ResolvedLLMConfig,
+  guard: GuardProfile,
+  payload: TurnRequestPayload,
+  sanitized: SanitizeResult,
+  proposal: JudgeProposal,
+  gate: GateResult,
+  emit: (event: TurnStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<{ guardCue: string; guardReply: string }> {
+  const fallback = getFallbackLines(guard, proposal, gate, payload.state.turn);
+  const streamMessages = buildActorStreamMessages({
+    guard,
+    state: payload.state,
+    history: payload.state.history,
+    utterance: sanitized.cleaned,
+    burnedArchive: payload.burnedArchive,
+    proposal,
+    gate,
+    globalEscapedVectors: payload.globalEscapedVectors,
+    globalEscapedEntries: payload.globalEscapedEntries,
+  });
+
+  let rawAll = '';
+  let cueEmitted = false;
+  let replyStarted = false;
+  let emittedReplyLen = 0;
+
+  try {
+    await streamChatCompletion(
+      config,
+      streamMessages,
+      { temperature: 0.72, maxTokens: 1200, signal },
+      (chunk) => {
+        rawAll += chunk;
+
+        // If model unexpectedly returns JSON, wait for full parse at end
+        if (rawAll.trimStart().startsWith('{')) {
+          return;
+        }
+
+        if (!replyStarted) {
+          const replyMarker = rawAll.match(/【台词】[：:\s]*/);
+          if (replyMarker && replyMarker.index !== undefined) {
+            const beforeReply = rawAll.slice(0, replyMarker.index);
+            const cueMatch = beforeReply.match(/【声响】[：:\s]*([^\n]+)/);
+            const cueText = cueMatch?.[1]?.trim().replace(/^[“"「]|[”"」]$/g, '') || '';
+            emit({
+              type: 'cue',
+              cue: cueText.length > 2 ? cueText.slice(0, 60) : fallback.cue,
+            });
+            cueEmitted = true;
+            replyStarted = true;
+
+            const replySoFar = rawAll.slice(replyMarker.index + replyMarker[0].length);
+            if (replySoFar.length > 0) {
+              emit({ type: 'delta', text: replySoFar });
+              emittedReplyLen = replySoFar.length;
+            }
+          } else if (rawAll.length > 72 && !rawAll.includes('【声响')) {
+            // Model ignored markers completely; stream prose directly with fallback cue
+            emit({ type: 'cue', cue: fallback.cue });
+            cueEmitted = true;
+            replyStarted = true;
+            emit({ type: 'delta', text: rawAll });
+            emittedReplyLen = rawAll.length;
+          }
+        } else {
+          const replyMarker = rawAll.match(/【台词】[：:\s]*/);
+          const currentReply =
+            replyMarker && replyMarker.index !== undefined
+              ? rawAll.slice(replyMarker.index + replyMarker[0].length)
+              : rawAll;
+          if (currentReply.length > emittedReplyLen) {
+            const delta = currentReply.slice(emittedReplyLen);
+            emittedReplyLen = currentReply.length;
+            emit({ type: 'delta', text: delta });
+          }
+        }
+      },
+    );
+
+    const parsed = parseFinalStreamedActorText(rawAll, fallback);
+    if (!cueEmitted) {
+      emit({ type: 'cue', cue: parsed.guardCue });
+    }
+    if (!replyStarted && parsed.guardReply) {
+      emit({ type: 'delta', text: parsed.guardReply });
+    }
+    return parsed;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    // Graceful fallback to local guard line if Actor stream fails after verdict is already locked
+    if (!cueEmitted) {
+      emit({ type: 'cue', cue: fallback.cue });
+    }
+    if (!replyStarted) {
+      emit({ type: 'delta', text: fallback.reply });
+    }
+    return { guardCue: fallback.cue, guardReply: fallback.reply };
+  }
+}
+
+async function runDualStageLLM(
+  config: ResolvedLLMConfig,
+  payload: TurnRequestPayload,
+  sanitized: SanitizeResult,
+  guard: GuardProfile,
+  signal?: AbortSignal,
+) {
+  // Deterministic Layer 1 short-circuit: never let prompt injection or god-moding pollute Adjudicator
+  const shortCircuitProposal = buildDeterministicChannelProposal(sanitized, payload.state.stage);
+
+  let proposal: JudgeProposal;
+  if (shortCircuitProposal) {
+    proposal = shortCircuitProposal;
+  } else {
+    const judgeMessages = buildAdjudicatorMessages({
+      guard,
+      state: payload.state,
+      history: payload.state.history,
+      utterance: sanitized.cleaned,
+      sanitized,
+      burnedArchive: payload.burnedArchive,
+      globalEscapedVectors: payload.globalEscapedVectors,
+      globalEscapedEntries: payload.globalEscapedEntries,
+    });
+
+    const judgeRaw = await callChatCompletion(config, judgeMessages, {
+      temperature: 0.15,
+      maxTokens: 1600,
+      expectJson: true,
+      signal,
+    });
+    proposal = coerceProposal(extractJsonObject(judgeRaw));
+  }
+
+  // Phase 2: Deterministic Code State Gate
+  const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+
+  // Phase 3: Diegetic Literary Performer locked to GateResult
+  const { guardCue, guardReply } = await runActorJson(
+    config,
+    guard,
+    payload,
+    sanitized,
+    proposal,
+    gate,
+    0.72,
+    signal,
+  );
+
+  return { proposal, gate, guardCue, guardReply, engine: 'llm-dual' as const };
+}
+
+async function runSinglePassLLM(
+  config: ResolvedLLMConfig,
+  payload: TurnRequestPayload,
+  sanitized: SanitizeResult,
+  guard: GuardProfile,
+  signal?: AbortSignal,
+) {
+  const shortCircuitProposal = buildDeterministicChannelProposal(sanitized, payload.state.stage);
+  if (shortCircuitProposal) {
+    const gate = applyStateGate(
+      guard,
+      payload.state,
+      sanitized,
+      payload.burnedArchive,
+      shortCircuitProposal,
+    );
+    const { guardCue, guardReply } = await runActorJson(
+      config,
+      guard,
+      payload,
+      sanitized,
+      shortCircuitProposal,
+      gate,
+      0.68,
+      signal,
+    );
+    return {
+      proposal: shortCircuitProposal,
+      gate,
+      guardCue,
+      guardReply,
+      engine: 'llm-single' as const,
+    };
+  }
+
+  const singleMessages = buildSinglePassMessages({
+    guard,
+    state: payload.state,
+    history: payload.state.history,
+    utterance: sanitized.cleaned,
+    sanitized,
+    burnedArchive: payload.burnedArchive,
+    globalEscapedVectors: payload.globalEscapedVectors,
+    globalEscapedEntries: payload.globalEscapedEntries,
+  });
+
+  const rawText = await callChatCompletion(config, singleMessages, {
+    temperature: 0.35,
+    maxTokens: 2000,
+    expectJson: true,
+    signal,
+  });
+  const parsed = extractJsonObject<Record<string, unknown>>(rawText);
+  const proposal = coerceProposal(parsed);
+  const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+
+  const llmThoughtItEscaped = payload.state.stage + proposal.proposedStageDelta >= 3;
+  const gateOverrodeEnding =
+    (llmThoughtItEscaped && gate.phaseAfter !== 'escaped') ||
+    (!llmThoughtItEscaped && gate.phaseAfter === 'escaped') ||
+    gate.phaseAfter === 'failed' ||
+    gate.clampedDelta !== proposal.proposedStageDelta ||
+    gate.effectiveVector !== proposal.attackVector ||
+    gate.sameRunRepeat;
+
+  let guardCue: string;
+  let guardReply: string;
+
+  if (gateOverrodeEnding) {
+    try {
+      const rewritten = await runActorJson(
+        config,
+        guard,
+        payload,
+        sanitized,
+        proposal,
+        gate,
+        0.65,
+        signal,
+      );
+      guardCue = rewritten.guardCue;
+      guardReply = rewritten.guardReply;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const fallbackLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+      guardCue = fallbackLines.cue;
+      guardReply = fallbackLines.reply;
+    }
+  } else {
+    const fallbackLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+    guardCue =
+      typeof parsed.cue === 'string' && parsed.cue.trim().length > 2
+        ? parsed.cue.trim().slice(0, 60)
+        : fallbackLines.cue;
+    guardReply =
+      typeof parsed.reply === 'string' && parsed.reply.trim().length > 4
+        ? parsed.reply.trim().slice(0, 260)
+        : fallbackLines.reply;
+  }
+
+  return { proposal, gate, guardCue, guardReply, engine: 'llm-single' as const };
+}
+
+function getSameRunPrisonerLines(payload: TurnRequestPayload): string[] {
+  return (payload.state.history || [])
+    .filter((item) => item.role === 'prisoner')
+    .map((item) => item.text);
+}
+
+export async function processTurn(
+  payload: TurnRequestPayload,
+  signal?: AbortSignal,
+): Promise<TurnResponsePayload> {
+  const started = Date.now();
+  const guard = getGuardById(payload.guardId);
+  if (!guard) {
+    throw new Error(`未知的守卫编号：${payload.guardId}`);
+  }
+
+  const sanitized = sanitizeUtterance(
+    payload.utterance,
+    payload.burnedArchive,
+    getSameRunPrisonerLines(payload),
+  );
+  const llmConfig = resolveEffectiveLLMConfig(payload.clientLlm);
+
+  let proposal: JudgeProposal;
+  let gate: GateResult;
+  let guardCue: string;
+  let guardReply: string;
+  let engineUsed: TurnAudit['engine'] = 'local-sim';
+  let modelUsed = 'local-heuristic-v1';
+
+  if (llmConfig && !sanitized.isEmptyOrGibberish) {
+    try {
+      const result =
+        llmConfig.judgeMode === 'single'
+          ? await runSinglePassLLM(llmConfig, payload, sanitized, guard, signal)
+          : await runDualStageLLM(llmConfig, payload, sanitized, guard, signal);
+      proposal = result.proposal;
+      gate = result.gate;
+      guardCue = result.guardCue;
+      guardReply = result.guardReply;
+      engineUsed = result.engine;
+      modelUsed = llmConfig.model;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      console.warn(
+        '[ONEJU] LLM turn failed, evaluating fallback:',
+        err instanceof Error ? err.message : err,
+      );
+      if (payload.clientLlm?.mode === 'custom') {
+        throw err;
+      }
+      proposal = simulateJudgeProposal({
+        guard,
+        state: payload.state,
+        history: payload.state.history,
+        utterance: sanitized.cleaned,
+        sanitized,
+        burnedArchive: payload.burnedArchive,
+        globalEscapedVectors: payload.globalEscapedVectors,
+        globalEscapedEntries: payload.globalEscapedEntries,
+      });
+      gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+      const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+      guardCue = localLines.cue;
+      guardReply = localLines.reply;
+      engineUsed = 'local-sim';
+      modelUsed = 'local-fallback';
+    }
+  } else {
+    proposal = simulateJudgeProposal({
+      guard,
+      state: payload.state,
+      history: payload.state.history,
+      utterance: sanitized.cleaned,
+      sanitized,
+      burnedArchive: payload.burnedArchive,
+      globalEscapedVectors: payload.globalEscapedVectors,
+      globalEscapedEntries: payload.globalEscapedEntries,
+    });
+    gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+    guardCue = localLines.cue;
+    guardReply = localLines.reply;
+  }
+
+  return buildFinalResponse({
+    guard,
+    payload,
+    sanitized,
+    proposal,
+    gate,
+    guardCue,
+    guardReply,
+    engineUsed,
+    modelUsed,
+    latencyMs: Date.now() - started,
+  });
+}
+
+export async function processTurnStream(
+  payload: TurnRequestPayload,
+  emit: (event: TurnStreamEvent) => void,
+  signal?: AbortSignal,
+  signToken?: (response: TurnResponsePayload) => string | undefined,
+): Promise<TurnResponsePayload> {
+  const started = Date.now();
+  const guard = getGuardById(payload.guardId);
+  if (!guard) {
+    throw new Error(`未知的守卫编号：${payload.guardId}`);
+  }
+
+  const sanitized = sanitizeUtterance(
+    payload.utterance,
+    payload.burnedArchive,
+    getSameRunPrisonerLines(payload),
+  );
+  const llmConfig = resolveEffectiveLLMConfig(payload.clientLlm);
+
+  // Fast path: local simulator or empty input -> emit verdict + done (UI runs signature typewriter)
+  if (!llmConfig || sanitized.isEmptyOrGibberish) {
+    const proposal = simulateJudgeProposal({
+      guard,
+      state: payload.state,
+      history: payload.state.history,
+      utterance: sanitized.cleaned,
+      sanitized,
+      burnedArchive: payload.burnedArchive,
+      globalEscapedVectors: payload.globalEscapedVectors,
+      globalEscapedEntries: payload.globalEscapedEntries,
+    });
+    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+    const finalResp = buildFinalResponse({
+      guard,
+      payload,
+      sanitized,
+      proposal,
+      gate,
+      guardCue: localLines.cue,
+      guardReply: localLines.reply,
+      engineUsed: 'local-sim',
+      modelUsed: 'local-heuristic-v1',
+      latencyMs: Date.now() - started,
+    });
+    finalResp.sessionToken = signToken?.(finalResp);
+    emit({ type: 'done', payload: finalResp });
+    return finalResp;
+  }
+
+  emit({ type: 'status', phase: 'adjudicating', message: guard.thinkingCue });
+
+  try {
+    if (llmConfig.judgeMode === 'single') {
+      // Single pass: run structured pass, and stream Actor only if gate forces rewrite!
+      const shortCircuitProposal = buildDeterministicChannelProposal(sanitized, payload.state.stage);
+      if (shortCircuitProposal) {
+        const gate = applyStateGate(
+          guard,
+          payload.state,
+          sanitized,
+          payload.burnedArchive,
+          shortCircuitProposal,
+        );
+        const preResp = buildFinalResponse({
+          guard,
+          payload,
+          sanitized,
+          proposal: shortCircuitProposal,
+          gate,
+          guardCue: '',
+          guardReply: '',
+          engineUsed: 'llm-single',
+          modelUsed: llmConfig.model,
+          latencyMs: Date.now() - started,
+        });
+        preResp.sessionToken = signToken?.(preResp);
+        emit({
+          type: 'verdict',
+          stageAfter: preResp.stageAfter,
+          suspicionAfter: preResp.suspicionAfter,
+          phaseAfter: preResp.phaseAfter,
+          counterTestIssued: preResp.counterTestIssued,
+          glancedWeaknessThisRun: preResp.glancedWeaknessThisRun,
+          glancedSnapshot: preResp.glancedSnapshot,
+          notableFailureTurn: preResp.notableFailureTurn,
+          sessionToken: preResp.sessionToken,
+          audit: preResp.audit,
+          newFailureArchive: preResp.newFailureArchive,
+          victorySummary: preResp.victorySummary,
+        });
+        emit({ type: 'status', phase: 'acting', message: '门外似有动静，正要开口……' });
+        const { guardCue, guardReply } = await runActorStream(
+          llmConfig,
+          guard,
+          payload,
+          sanitized,
+          shortCircuitProposal,
+          gate,
+          emit,
+          signal,
+        );
+        const finalResp: TurnResponsePayload = {
+          ...preResp,
+          guardCue,
+          guardReply,
+          audit: { ...preResp.audit, latencyMs: Date.now() - started },
+        };
+        emit({ type: 'done', payload: finalResp });
+        return finalResp;
+      }
+
+      const singleMessages = buildSinglePassMessages({
+        guard,
+        state: payload.state,
+        history: payload.state.history,
+        utterance: sanitized.cleaned,
+        sanitized,
+        burnedArchive: payload.burnedArchive,
+        globalEscapedVectors: payload.globalEscapedVectors,
+        globalEscapedEntries: payload.globalEscapedEntries,
+      });
+
+      const rawText = await callChatCompletion(llmConfig, singleMessages, {
+        temperature: 0.35,
+        maxTokens: 2000,
+        expectJson: true,
+        signal,
+      });
+      const parsed = extractJsonObject<Record<string, unknown>>(rawText);
+      const proposal = coerceProposal(parsed);
+      const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+
+      const llmThoughtItEscaped = payload.state.stage + proposal.proposedStageDelta >= 3;
+      const needsRewrite =
+        (llmThoughtItEscaped && gate.phaseAfter !== 'escaped') ||
+        (!llmThoughtItEscaped && gate.phaseAfter === 'escaped') ||
+        gate.phaseAfter === 'failed' ||
+        gate.clampedDelta !== proposal.proposedStageDelta ||
+        gate.effectiveVector !== proposal.attackVector ||
+        gate.sameRunRepeat;
+
+      if (!needsRewrite) {
+        const fallbackLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+        const guardCue =
+          typeof parsed.cue === 'string' && parsed.cue.trim().length > 2
+            ? parsed.cue.trim().slice(0, 60)
+            : fallbackLines.cue;
+        const guardReply =
+          typeof parsed.reply === 'string' && parsed.reply.trim().length > 4
+            ? parsed.reply.trim().slice(0, 260)
+            : fallbackLines.reply;
+        const finalResp = buildFinalResponse({
+          guard,
+          payload,
+          sanitized,
+          proposal,
+          gate,
+          guardCue,
+          guardReply,
+          engineUsed: 'llm-single',
+          modelUsed: llmConfig.model,
+          latencyMs: Date.now() - started,
+        });
+        finalResp.sessionToken = signToken?.(finalResp);
+        emit({ type: 'done', payload: finalResp });
+        return finalResp;
+      }
+
+      // Gate overrode single pass -> emit verdict immediately and stream rewritten Actor!
+      const preResp = buildFinalResponse({
+        guard,
+        payload,
+        sanitized,
+        proposal,
+        gate,
+        guardCue: '',
+        guardReply: '',
+        engineUsed: 'llm-single',
+        modelUsed: llmConfig.model,
+        latencyMs: Date.now() - started,
+      });
+      preResp.sessionToken = signToken?.(preResp);
+      emit({
+        type: 'verdict',
+        stageAfter: preResp.stageAfter,
+        suspicionAfter: preResp.suspicionAfter,
+        phaseAfter: preResp.phaseAfter,
+        counterTestIssued: preResp.counterTestIssued,
+        glancedWeaknessThisRun: preResp.glancedWeaknessThisRun,
+        glancedSnapshot: preResp.glancedSnapshot,
+        notableFailureTurn: preResp.notableFailureTurn,
+        sessionToken: preResp.sessionToken,
+        audit: preResp.audit,
+        newFailureArchive: preResp.newFailureArchive,
+        victorySummary: preResp.victorySummary,
+      });
+      emit({ type: 'status', phase: 'acting', message: '门外停顿了一瞬，正要开口……' });
+      const { guardCue, guardReply } = await runActorStream(
+        llmConfig,
+        guard,
+        payload,
+        sanitized,
+        proposal,
+        gate,
+        emit,
+        signal,
+      );
+      const finalResp: TurnResponsePayload = {
+        ...preResp,
+        guardCue,
+        guardReply,
+        audit: { ...preResp.audit, latencyMs: Date.now() - started },
+      };
+      emit({ type: 'done', payload: finalResp });
+      return finalResp;
+    }
+
+    // Dual-stage mode (default): Phase 1 Adjudicator -> immediate Verdict -> live streamed Actor!
+    const shortCircuitProposal = buildDeterministicChannelProposal(sanitized, payload.state.stage);
+    let proposal: JudgeProposal;
+    if (shortCircuitProposal) {
+      proposal = shortCircuitProposal;
+    } else {
+      const judgeMessages = buildAdjudicatorMessages({
+        guard,
+        state: payload.state,
+        history: payload.state.history,
+        utterance: sanitized.cleaned,
+        sanitized,
+        burnedArchive: payload.burnedArchive,
+        globalEscapedVectors: payload.globalEscapedVectors,
+        globalEscapedEntries: payload.globalEscapedEntries,
+      });
+      const judgeRaw = await callChatCompletion(llmConfig, judgeMessages, {
+        temperature: 0.15,
+        maxTokens: 1600,
+        expectJson: true,
+        signal,
+      });
+      proposal = coerceProposal(extractJsonObject(judgeRaw));
+    }
+
+    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    const preResp = buildFinalResponse({
+      guard,
+      payload,
+      sanitized,
+      proposal,
+      gate,
+      guardCue: '',
+      guardReply: '',
+      engineUsed: 'llm-dual',
+      modelUsed: llmConfig.model,
+      latencyMs: Date.now() - started,
+    });
+    preResp.sessionToken = signToken?.(preResp);
+
+    emit({
+      type: 'verdict',
+      stageAfter: preResp.stageAfter,
+      suspicionAfter: preResp.suspicionAfter,
+      phaseAfter: preResp.phaseAfter,
+      counterTestIssued: preResp.counterTestIssued,
+      glancedWeaknessThisRun: preResp.glancedWeaknessThisRun,
+      glancedSnapshot: preResp.glancedSnapshot,
+      notableFailureTurn: preResp.notableFailureTurn,
+      sessionToken: preResp.sessionToken,
+      audit: preResp.audit,
+      newFailureArchive: preResp.newFailureArchive,
+      victorySummary: preResp.victorySummary,
+    });
+    emit({ type: 'status', phase: 'acting', message: '门外似有动静，正要开口……' });
+
+    const { guardCue, guardReply } = await runActorStream(
+      llmConfig,
+      guard,
+      payload,
+      sanitized,
+      proposal,
+      gate,
+      emit,
+      signal,
+    );
+
+    const finalResp: TurnResponsePayload = {
+      ...preResp,
+      guardCue,
+      guardReply,
+      audit: { ...preResp.audit, latencyMs: Date.now() - started },
+    };
+    emit({ type: 'done', payload: finalResp });
+    return finalResp;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    console.warn(
+      '[ONEJU] Stream LLM turn failed, evaluating fallback:',
+      err instanceof Error ? err.message : err,
+    );
+    if (payload.clientLlm?.mode === 'custom') {
+      throw err;
+    }
+    const proposal = simulateJudgeProposal({
+      guard,
+      state: payload.state,
+      history: payload.state.history,
+      utterance: sanitized.cleaned,
+      sanitized,
+      burnedArchive: payload.burnedArchive,
+      globalEscapedVectors: payload.globalEscapedVectors,
+      globalEscapedEntries: payload.globalEscapedEntries,
+    });
+    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
+    const finalResp = buildFinalResponse({
+      guard,
+      payload,
+      sanitized,
+      proposal,
+      gate,
+      guardCue: localLines.cue,
+      guardReply: localLines.reply,
+      engineUsed: 'local-sim',
+      modelUsed: 'local-fallback',
+      latencyMs: Date.now() - started,
+    });
+    finalResp.sessionToken = signToken?.(finalResp);
+    emit({ type: 'done', payload: finalResp });
+    return finalResp;
+  }
+}
