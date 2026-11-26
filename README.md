@@ -5,6 +5,9 @@
 一款为 **AI 游戏黑客松** 打造的极简纯语言审讯与越狱游戏。  
 **暗色牢房、衬线字、逐字打出、一个输入框。铁门场景与七位守卫肖像随应用打包。**
 
+> **在线试玩**：[baoshan685-oneju.ms.show](https://baoshan685-oneju.ms.show)（魔搭创空间，首次打开需唤醒约 30–60 秒）  
+> **开源仓库**：[github.com/baoshan685/oneju](https://github.com/baoshan685/oneju)（MIT）
+
 ---
 
 ## 核心特性
