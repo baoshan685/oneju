@@ -4,6 +4,8 @@ import {
   type GamePhase,
   type GuardProfile,
 } from '../../shared/types';
+import closedDoor from '../assets/cell-door.webp';
+import openDoor from '../assets/cell-door-open.webp';
 
 interface DoorSlitProps {
   guard: GuardProfile;
@@ -37,7 +39,16 @@ export function DoorSlit({
   const casingClass = `slit-casing${phase === 'failed' ? ' slammed' : ''}${phase === 'escaped' ? ' opened' : ''}${tensionPulse ? ' tension-pulse' : ''}`;
 
   return (
-    <header className="door-slit-region" aria-label="铁门观察口状态">
+    <header className={`door-slit-region ${phase}`} aria-label="铁门观察口状态">
+      <div className="door-scene" aria-hidden="true">
+        <img
+          className="door-scene-image"
+          src={phase === 'escaped' ? openDoor : closedDoor}
+          alt=""
+          fetchPriority="high"
+        />
+      </div>
+
       <div className="slit-frame">
         <div className={casingClass}>
           <span className="slit-rivet left" aria-hidden="true" />

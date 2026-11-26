@@ -98,7 +98,7 @@ a:focus-visible {
   transform: scale(1.08);
 }
 
-/* Ultra-subtle pure-CSS architectural film grain (zero external image assets) */
+/* Fine film grain across the cell */
 .cell-grain {
   position: fixed;
   inset: 0;
@@ -210,22 +210,71 @@ a:focus-visible {
   user-select: none;
 }
 
-/* Pure-CSS Physical Iron Door Observation Slit */
+/* Cell artwork and interactive observation slit */
 .door-slit-region {
   position: relative;
   z-index: 5;
   flex-shrink: 0;
-  width: 100%;
-  max-width: 660px;
-  padding: 14px 24px 14px;
+  width: calc(100% - 36px);
+  max-width: 604px;
+  height: clamp(124px, 24dvh, 222px);
+  margin-top: 8px;
+  padding: 8px 14px 12px;
   display: flex;
   flex-direction: column;
+  justify-content: flex-end;
   align-items: center;
-  gap: 13px;
+  gap: 6px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  background: var(--bg-elevated);
+  isolation: isolate;
+}
+
+.door-scene,
+.door-scene::before,
+.door-scene::after {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.door-scene {
+  z-index: -1;
+}
+
+.door-scene::before,
+.door-scene::after {
+  content: '';
+}
+
+.door-scene::before {
+  z-index: 1;
+  background: radial-gradient(ellipse at 50% 74%, rgba(var(--slit-rgb), 0.3), transparent 67%);
+  opacity: var(--ambient-opacity);
+  transition: opacity 0.85s ease;
+}
+
+.door-scene::after {
+  background: linear-gradient(180deg, rgba(6, 6, 7, 0.08) 24%, rgba(6, 6, 7, 0.7) 71%, #080809 100%);
+}
+
+.door-scene-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 30%;
+  transition: opacity 0.65s ease;
+}
+
+.door-slit-region.failed .door-scene-image {
+  opacity: 0.48;
 }
 
 .slit-frame {
   position: relative;
+  flex-shrink: 0;
   width: 244px;
   height: 46px;
   display: flex;
@@ -486,7 +535,7 @@ a:focus-visible {
   gap: 8px 14px;
   font-size: 12.5px;
   letter-spacing: 0.14em;
-  color: var(--ink-muted);
+  color: var(--ink-soft);
 }
 
 .slit-guard-identity {
@@ -494,7 +543,7 @@ a:focus-visible {
 }
 
 .slit-guard-archetype {
-  color: var(--ink-muted);
+  color: var(--ink-soft);
   font-size: 12px;
 }
 
@@ -581,23 +630,26 @@ a:focus-visible {
 .premise-epigraph {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 12px;
   padding-bottom: 18px;
   border-bottom: 1px solid rgba(234, 228, 216, 0.1);
   animation: fade-in 0.8s ease;
 }
 
 .premise-title {
-  font-size: 12px;
-  letter-spacing: 0.34em;
-  color: rgba(217, 182, 117, 0.82);
+  margin: 0;
+  font-size: clamp(30px, 5vw, 58px);
+  font-weight: 500;
+  line-height: 1.12;
+  letter-spacing: 0.08em;
+  color: var(--ink);
 }
 
 .premise-desc {
   font-size: 13.5px;
   line-height: 1.85;
   letter-spacing: 0.05em;
-  color: var(--ink-muted);
+  color: var(--ink-soft);
 }
 
 /* Wall Scratch Banner: etched dashed rule to distinguish from dialogue & cards */
@@ -1121,8 +1173,7 @@ a:focus-visible {
   flex: 1;
   min-width: 0;
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
   gap: 14px;
   text-align: left;
   background: none;
@@ -1142,11 +1193,26 @@ a:focus-visible {
   transform: translateX(4px);
 }
 
+.corridor-portrait {
+  display: block;
+  flex-shrink: 0;
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border: 1px solid rgba(var(--door-rgb), 0.24);
+  background: var(--bg-elevated);
+}
+
+.corridor-item.current .corridor-portrait {
+  border-color: rgba(var(--door-rgb), 0.65);
+}
+
 .corridor-item.current {
   color: var(--ink);
 }
 
 .corridor-main {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -1195,6 +1261,7 @@ a:focus-visible {
 }
 
 .corridor-status {
+  flex-shrink: 0;
   font-size: 12px;
   letter-spacing: 0.1em;
   white-space: nowrap;
@@ -1385,9 +1452,6 @@ a:focus-visible {
   .whisper-hide-xs {
     display: none;
   }
-  .door-slit-region {
-    padding: 10px 16px 12px;
-  }
   .reading-stage {
     padding: 14px 18px 68px;
   }
@@ -1406,8 +1470,59 @@ a:focus-visible {
   .corridor-row {
     flex-wrap: wrap;
   }
+  .corridor-portrait {
+    width: 54px;
+    height: 54px;
+  }
   .corridor-dossier-toggle {
     margin: 0 0 12px 20px;
+  }
+}
+
+@media (min-width: 900px) and (min-height: 540px) {
+  .cell-viewport {
+    display: grid;
+    grid-template-columns: minmax(36px, 1fr) minmax(0, 570px) clamp(40px, 6vw, 96px)
+      minmax(0, 570px) minmax(36px, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    align-items: stretch;
+    padding-block: 8px clamp(22px, 4.5dvh, 48px);
+  }
+
+  .whisper-bar {
+    grid-area: 1 / 2 / 2 / 5;
+    padding: 14px 0 22px;
+  }
+
+  .door-slit-region {
+    grid-area: 2 / 4 / 4 / 5;
+    width: 100%;
+    max-width: none;
+    height: auto;
+    margin: 0;
+    padding-bottom: 19px;
+  }
+
+  .door-scene-image {
+    object-position: 50% 50%;
+  }
+
+  .door-scene::after {
+    background: linear-gradient(180deg, transparent 58%, rgba(6, 6, 7, 0.15) 72%, #080809 100%);
+  }
+
+  .reading-stage {
+    grid-area: 2 / 2 / 3 / 3;
+    padding-inline: 0;
+  }
+
+  .transcript-flow.opening-focus {
+    padding-top: clamp(30px, 12dvh, 140px);
+  }
+
+  .speech-dock {
+    grid-area: 3 / 2 / 4 / 3;
+    padding: 8px 0 0;
   }
 }
 
@@ -1423,6 +1538,8 @@ a:focus-visible {
     animation: none !important;
   }
   .cell-ambient-light,
+  .door-scene::before,
+  .door-scene-image,
   .slit-aperture,
   .slit-beam,
   .slit-casing {

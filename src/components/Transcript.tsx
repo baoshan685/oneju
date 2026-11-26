@@ -102,7 +102,7 @@ export function Transcript({
       <div className={`transcript-flow${isOpeningFocus ? ' opening-focus' : ''}`}>
         {showPremiseWhisper && (
           <div className="premise-epigraph">
-            <span className="premise-title">一句话越狱</span>
+            <h1 className="premise-title">一句话越狱</h1>
             <span className="premise-desc">
               你被反锁在屋里。没有按键，没有道具——隔着门缝，用语言说服守卫为你开门。
             </span>

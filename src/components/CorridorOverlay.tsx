@@ -1,6 +1,23 @@
 import { useState, type CSSProperties } from 'react';
 import { GUARDS } from '../../shared/guards';
 import type { FailureArchiveEntry, GuardId, VictoryDossier } from '../../shared/types';
+import chenPortrait from '../assets/guards/chen.webp';
+import linPortrait from '../assets/guards/lin.webp';
+import mirrorPortrait from '../assets/guards/mirror9.webp';
+import moPortrait from '../assets/guards/mo.webp';
+import qianPortrait from '../assets/guards/qian.webp';
+import wardenPortrait from '../assets/guards/warden0.webp';
+import zhouPortrait from '../assets/guards/zhou.webp';
+
+const GUARD_PORTRAITS: Record<GuardId, string> = {
+  chen: chenPortrait,
+  zhou: zhouPortrait,
+  qian: qianPortrait,
+  lin: linPortrait,
+  mo: moPortrait,
+  mirror9: mirrorPortrait,
+  warden0: wardenPortrait,
+};
 
 interface CorridorOverlayProps {
   currentGuardId: GuardId;
@@ -87,6 +104,14 @@ export function CorridorOverlay({
                       onClose();
                     }}
                   >
+                    <img
+                      className="corridor-portrait"
+                      src={GUARD_PORTRAITS[guard.id]}
+                      alt=""
+                      width={72}
+                      height={72}
+                      loading="lazy"
+                    />
                     <div className="corridor-main">
                       <span className="corridor-name-line">
                         <span
