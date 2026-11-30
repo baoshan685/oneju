@@ -5,7 +5,8 @@ dist/
 *.log
 .DS_Store
 Thumbs.db
-# 本地截图与临时脚本（不随仓库发布）
+
+# local screenshots and throwaway scripts (not published)
 .shots/
 .tmp-*.cjs
 .tmp-server-*.log
