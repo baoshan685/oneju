@@ -121,11 +121,15 @@ export function resolveAction(input: ActionGateInput): ActionOutcome {
         );
       }
       nextWorld.bolts = clampBolts(world.bolts + 1);
+      // 触发理由必须写实：踩雷与"张力够高"是两条不同的前置条件，不能混着说
+      const why = gate.redlineTriggered
+        ? `你踩到了${guard.name}的雷区（张力 ${gate.suspicionAfter}/100）`
+        : `张力 ${gate.suspicionAfter}/100 越过了加锁线`;
       return accept(
         actionId,
         nextWorld,
         relations,
-        `张力 ${gate.suspicionAfter}/100 触发了加锁，门闩由 ${world.bolts} 加到 ${nextWorld.bolts}`,
+        `${why}，门闩由 ${world.bolts} 加到 ${nextWorld.bolts}`,
         proposed,
       );
     }
