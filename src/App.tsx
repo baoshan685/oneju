@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { INITIAL_WORLD, clampBolts, type Ending, type WorldState } from '../shared/actions';
 import { GUARDS } from '../shared/guards';
 import type {
   DialogueEntry,
@@ -12,12 +13,20 @@ import { fetchHealth, submitTurnStream } from './api/gameClient';
 import { soundEngine } from './audio/soundEngine';
 import { CorridorOverlay } from './components/CorridorOverlay';
 import { DoorSlit } from './components/DoorSlit';
+import { RelationPanel } from './components/RelationPanel';
 import { SettingsOverlay } from './components/SettingsOverlay';
 import { SpeechInput } from './components/SpeechInput';
 import { Transcript } from './components/Transcript';
 import { WallArchiveOverlay } from './components/WallArchiveOverlay';
 import { WhisperBar } from './components/WhisperBar';
-import { useGameStore } from './state/useGameStore';
+import { WorldBar } from './components/WorldBar';
+import { buildActionSystemLine } from './state/actionNarration';
+import {
+  normalizeActionLog,
+  normalizeRelations,
+  normalizeWorld,
+  useGameStore,
+} from './state/useGameStore';
 
 type ActiveOverlay = 'none' | 'corridor' | 'archive' | 'settings';
 
@@ -59,6 +68,7 @@ export function App() {
   const [tensionPulse, setTensionPulse] = useState(false);
   const [latestFailure, setLatestFailure] = useState<FailureArchiveEntry | undefined>(undefined);
   const [decisiveLine, setDecisiveLine] = useState<string | undefined>(undefined);
+  const [ending, setEnding] = useState<Ending | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
@@ -111,6 +121,7 @@ export function App() {
       setErrorMessage(null);
       setLatestFailure(undefined);
       setDecisiveLine(undefined);
+      setEnding(null);
       selectGuard(guardId);
     },
     [cancelInFlight, selectGuard],
@@ -122,6 +133,7 @@ export function App() {
       setErrorMessage(null);
       setLatestFailure(undefined);
       setDecisiveLine(undefined);
+      setEnding(null);
       restartCurrentGuard(incrementAttempt);
     },
     [cancelInFlight, restartCurrentGuard],
@@ -260,10 +272,14 @@ export function App() {
           counterTestIssued: false,
           glancedWeaknessThisRun: false,
           usedVectorsThisRun: [],
+          world: normalizeWorld(),
+          relations: normalizeRelations(),
+          actionLog: [],
           history: [freshOpen],
         };
         setLatestFailure(undefined);
         setDecisiveLine(undefined);
+        setEnding(null);
       }
 
       const nextTurn = activeSession.turn + 1;
@@ -294,6 +310,9 @@ export function App() {
       let attemptPersisted = false;
       let streamedCue = '';
       let streamedText = '';
+      // 流式路径里 verdict 事件同样带 world / relations / action / ending，先存下来
+      let streamedWorld: WorldState | undefined;
+      let streamedAction: TurnResponsePayload['action'] | undefined;
 
       const ensureAttemptPersisted = () => {
         if (bumpedAttemptOnSuccess && !attemptPersisted) {
@@ -318,6 +337,9 @@ export function App() {
               notableFailureTurn: activeSession.notableFailureTurn,
               usedVectorsThisRun: activeSession.usedVectorsThisRun,
               sessionToken: activeSession.sessionToken,
+              world: activeSession.world ?? INITIAL_WORLD,
+              relations: activeSession.relations ?? normalizeRelations(),
+              actionLog: activeSession.actionLog ?? [],
               history: activeSession.history
                 .filter((e): e is DialogueEntry & { role: 'guard' | 'prisoner' } =>
                   e.role === 'guard' || e.role === 'prisoner',
@@ -343,6 +365,10 @@ export function App() {
               verdictApplied = true;
               ensureAttemptPersisted();
 
+              if (verdict.world) streamedWorld = verdict.world;
+              if (verdict.action) streamedAction = verdict.action;
+              if (verdict.ending !== undefined) setEnding(verdict.ending ?? null);
+
               setSession((prev) => ({
                 ...prev,
                 turn: nextTurn,
@@ -354,6 +380,8 @@ export function App() {
                 glancedSnapshot: verdict.glancedSnapshot,
                 notableFailureTurn: verdict.notableFailureTurn,
                 sessionToken: verdict.sessionToken,
+                world: verdict.world ? normalizeWorld(verdict.world) : prev.world,
+                relations: verdict.relations ? normalizeRelations(verdict.relations) : prev.relations,
                 usedVectorsThisRun: [...prev.usedVectorsThisRun, verdict.audit.attackVector],
               }));
 
@@ -432,6 +460,40 @@ export function App() {
           audit: response.audit,
         };
 
+        // 行动层：世界 / 关系 / 行动日志 / 守卫动作的系统行
+        const finalWorld = response.world
+          ? normalizeWorld(response.world)
+          : streamedWorld
+            ? normalizeWorld(streamedWorld)
+            : undefined;
+        const finalRelations = response.relations ? normalizeRelations(response.relations) : undefined;
+        const finalActionLog = response.actionLog ? normalizeActionLog(response.actionLog) : undefined;
+        const finalAction = response.action ?? streamedAction;
+        const boltsBefore = clampBolts((activeSession.world ?? INITIAL_WORLD).bolts);
+        const lastLoggedBolts =
+          finalActionLog && finalActionLog.length > 0
+            ? finalActionLog[finalActionLog.length - 1].boltsAfter
+            : undefined;
+        const boltsAfter = finalWorld?.bolts ?? lastLoggedBolts ?? response.audit.boltsAfter;
+        const systemLine = finalAction
+          ? buildActionSystemLine({
+              guardName: currentGuard.name,
+              action: finalAction,
+              tension: response.suspicionAfter,
+              relations: finalRelations ?? activeSession.relations,
+              boltsBefore,
+              boltsAfter,
+            })
+          : null;
+        const systemEntry: DialogueEntry | null = systemLine
+          ? {
+              id: `sys-${nextTurn}-${Date.now()}`,
+              role: 'system',
+              text: systemLine,
+              turn: nextTurn,
+            }
+          : null;
+
         setSession((prev) => ({
           ...prev,
           turn: nextTurn,
@@ -443,11 +505,18 @@ export function App() {
           glancedSnapshot: response.glancedSnapshot,
           notableFailureTurn: response.notableFailureTurn,
           sessionToken: response.sessionToken,
+          world: finalWorld ?? prev.world,
+          relations: finalRelations ?? prev.relations,
+          actionLog: finalActionLog ?? prev.actionLog,
           usedVectorsThisRun: verdictApplied
             ? prev.usedVectorsThisRun
             : [...prev.usedVectorsThisRun, response.audit.attackVector],
-          history: [...historyWithPrisoner, finalGuardEntry],
+          history: [...historyWithPrisoner, finalGuardEntry, ...(systemEntry ? [systemEntry] : [])],
         }));
+
+        if (response.ending !== undefined) {
+          setEnding(response.ending ?? null);
+        }
 
         if (!verdictApplied) {
           applyOutcomeEffects(
@@ -554,9 +623,15 @@ export function App() {
     latestFailure ??
     (session.phase === 'failed' ? currentArchive[currentArchive.length - 1] : undefined);
 
+  // 行动层：旧存档 / 旧服务端没有这些字段时一律按初始值兜底
+  const world = normalizeWorld(session.world);
+  const relations = normalizeRelations(session.relations);
+  const actionLog = session.actionLog ?? [];
+  const turnsLeft = Math.max(0, currentGuard.maxTurns - session.turn);
+
   return (
     <div
-      className={`cell-viewport${slamShake ? ' slam-shake' : ''}${session.phase === 'escaped' ? ' phase-escaped' : ''}`}
+      className={`cell-viewport${slamShake ? ' slam-shake' : ''}${session.phase === 'escaped' ? ' phase-escaped' : ''}${world.hatchClosed ? ' hatch-closed' : ''}`}
       style={
         {
           '--slit-rgb': currentGuard.slitColor,
@@ -593,7 +668,13 @@ export function App() {
         isThinking={isThinking}
         tensionPulse={tensionPulse}
         showTelemetry={persistent.xrayEnabled}
+        hatchClosed={world.hatchClosed}
       />
+
+      <section className="telemetry-rack" aria-label="状态量化与门后世界">
+        <RelationPanel relations={relations} tension={session.suspicion} />
+        <WorldBar world={world} turnsLeft={turnsLeft} />
+      </section>
 
       <Transcript
         guard={currentGuard}
@@ -610,6 +691,8 @@ export function App() {
         showPremise={escapedCount === 0}
         latestFailure={effectiveLatestFailure}
         decisiveLine={effectiveDecisiveLine}
+        ending={ending}
+        actionLog={actionLog}
         onTypingChange={setIsGuardTyping}
         onOpenArchive={() => setOverlay('archive')}
         onToggleXray={toggleXray}
@@ -649,6 +732,7 @@ export function App() {
             setErrorMessage(null);
             setLatestFailure(undefined);
             setDecisiveLine(undefined);
+            setEnding(null);
             clearGuardArchive(currentGuard.id);
           }}
           onClose={() => setOverlay('none')}
@@ -665,6 +749,7 @@ export function App() {
             setErrorMessage(null);
             setLatestFailure(undefined);
             setDecisiveLine(undefined);
+            setEnding(null);
             clearAllProgress();
           }}
           onClose={() => setOverlay('none')}

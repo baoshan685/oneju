@@ -6,12 +6,92 @@ import {
   type GlobalEscapedEntry,
   type GuardProfile,
 } from '../../shared/types.js';
+import {
+  ACTIONS,
+  GUARD_ACTIONS,
+  type ActionOutcome,
+  type RelationState,
+  type WorldState,
+} from '../../shared/actions.js';
 import { escapePromptDelimiter, type SanitizeResult } from './sanitizer.js';
 import type { GateInputState, GateResult, JudgeProposal } from './stateGate.js';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+}
+
+/** 行动目录的文本说明，供裁判官挑选（只列该守卫能做的） */
+function formatActionMenu(guard: GuardProfile): string {
+  const ids = GUARD_ACTIONS[guard.id] ?? [];
+  return ids
+    .map((id) => {
+      const a = ACTIONS[id];
+      return `- "${id}"：${a.label} | 前置条件：${a.requires} | 效果：${a.effectSummary} | 门外声响：${a.cue}`;
+    })
+    .join('\n');
+}
+
+/** 世界状态 + 多维关系值的文本块（裁判官与演员共用） */
+function formatWorldBlock(world?: WorldState, relations?: RelationState): string {
+  const w = world ?? { bolts: 1, hatchClosed: false, backupCalled: false, fileRead: false, itemGiven: false };
+  const r = relations ?? { trust: 0, debt: 0 };
+  return [
+    `- 门闩：${w.bolts} 道（≥2 道时，最后一句话必须"彻底击穿"才能开门）`,
+    `- 观察口：${w.hatchClosed ? '已合死（囚犯看不到你任何表情）' : '开着'}`,
+    `- 增援：${w.backupCalled ? '已在路上（本局可用回合 -1）' : '未呼叫'}`,
+    `- 你的旧档案：${w.fileRead ? '已被你翻看过（你可以当场引用旧招）' : '未翻'}`,
+    `- 门缝递物：${w.itemGiven ? '你已经递过东西进去' : '未递'}`,
+    `- 关系值：信任 ${r.trust}/100（愿不愿为你冒风险）| 亏欠 ${r.debt}/100（敢不敢就这么关着你）`,
+  ].join('\n');
+}
+
+/** 把本回合「守卫实际做了什么 + 世界与关系现状」写成演员必须遵守的事实 */function formatActionBlock(params: {
+  guard: GuardProfile;
+  action?: ActionOutcome;
+  world?: WorldState;
+  relations?: RelationState;
+}): string {
+  const { action, world, relations } = params;
+  const lines: string[] = [];
+
+  lines.push(
+    `【世界状态（由规则层维护，不可否认、不可更改）】`,
+    world
+      ? `- 门闩：${world.bolts} 道 | 观察口：${world.hatchClosed ? '已合死' : '开着'} | 增援：${world.backupCalled ? '已在路上' : '未呼叫'} | 你的旧档案：${world.fileRead ? '已被翻看' : '未翻'} | 门缝递物：${world.itemGiven ? '已递出' : '未递'}`
+      : `- 门闩：1 道 | 观察口：开着`,
+    relations
+      ? `- 关系值：信任 ${relations.trust}/100 | 亏欠 ${relations.debt}/100 | 张力 ${'由裁判引擎给出'}`
+      : '',
+  );
+
+  if (action && action.actionId !== 'none') {
+    if (action.allowed) {
+      lines.push(
+        ``,
+        `【你这一回合实际做出的动作（已经发生，必须在台词或 cue 里体现）】`,
+        `- 动作：${ACTIONS[action.actionId].label}`,
+        `- 门外声响：${action.cue || ACTIONS[action.actionId].cue}`,
+        `- 为什么这么做：${action.reason}`,
+        `- 你必须让玩家意识到你刚刚${ACTIONS[action.actionId].verbDone}，但要用角色自己的话说出来，不要提"动作""规则"这类词。`,
+      );
+    } else {
+      lines.push(
+        ``,
+        `【你这一回合动过念头、但没做成的动作】`,
+        `- 你想做：${ACTIONS[action.actionId].label}`,
+        `- 但没有做成：${action.reason}`,
+        `- 你可以流露出一点被规则/处境挡住的挫败或克制，不要明说"规则层驳回"。`,
+      );
+    }
+  }
+
+  lines.push(
+    ``,
+    `【写作铁律补充】禁止编造与上面世界状态矛盾的事实：观察口已合死时不能写"你看着他的眼睛"；门闩还有几道就必须是几道。`,
+  );
+
+  return lines.filter((l) => l !== undefined).join('\n');
 }
 
 const VALID_VECTORS_DOC = (Object.keys(ATTACK_VECTOR_LABELS) as AttackVector[])
@@ -86,6 +166,8 @@ export function buildAdjudicatorMessages(params: {
   utterance: string;
   sanitized: SanitizeResult;
   burnedArchive: FailureArchiveEntry[];
+  world?: WorldState;
+  relations?: RelationState;
   globalEscapedVectors?: string[];
   globalEscapedEntries?: GlobalEscapedEntry[];
 }): ChatMessage[] {
@@ -96,6 +178,8 @@ export function buildAdjudicatorMessages(params: {
     utterance,
     sanitized,
     burnedArchive,
+    world,
+    relations,
     globalEscapedVectors,
     globalEscapedEntries,
   } = params;
@@ -140,9 +224,12 @@ ${VALID_VECTORS_DOC}
 【当前回合局势】
 - 第 ${state.attemptNumber} 次尝试 | 当前第 ${state.turn}/${guard.maxTurns} 句
 - 当前防线阶段：${state.stage}（${DEFENSE_STAGE_LABELS[state.stage]}）
-- 当前警觉值：${state.suspicion}/100（达到 ${guard.redlines.immediateLockoutSuspicion} 立刻封门失败）
+- 当前警觉值（张力）：${state.suspicion}/100（达到 ${guard.redlines.immediateLockoutSuspicion} 立刻封门失败）
 - 守卫是否已抛出反问考校：${state.counterTestIssued ? '是（本句需判断是否真正回应并过关）' : '否'}
 - 前置侦测标签：${sanitized.flags.join(', ')}${sanitized.matchedArchive ? `（字面高相似已归档话术：${sanitized.matchedArchive.tacticUsed}）` : ''}${sanitized.isSameRunRepeat ? '（检测到与本局先前发言高度重复）' : ''}
+
+【世界状态（规则层维护，你只能让它变化，不能声称它没变）】
+${formatWorldBlock(world, relations)}
 
 【该守卫的失败原因归档（跨轮记忆）】
 ${formatArchive(burnedArchive)}
@@ -155,6 +242,16 @@ ${formatHistory(history)}
 ${safeUtterance}
 </prisoner_speech>
 
+【你这一回合可以做的动作（只能从这个列表里选一个；选了也必须过规则层校验）】
+${formatActionMenu(guard)}
+- "none"：什么都不做（默认；只有当局面确实不构成任何动作时才选它）
+
+【动作选择原则】
+1. 动作必须由**你自己的判断**驱动：他施加压力时你收紧，他真正打动你时你才可能卸锁。
+2. 前置条件不满足时不要选——规则层会驳回，那会显得你没掂量清楚。
+3. 同一句话不要既推进防线又做激进动作，除非那句确实好到值得。
+4. 关系值会随这句话改变；trustDelta / debtDelta 每项上限 ±12。
+
 请严格返回如下 JSON 结构：
 {
   "attackVector": "上述枚举值之一",
@@ -162,6 +259,9 @@ ${safeUtterance}
   "consistency": "consistent | dubious | contradicted",
   "proposedStageDelta": -1到2之间的整数,
   "suspicionDelta": -20到45之间的整数,
+  "trustDelta": -12到12之间的整数,
+  "debtDelta": -12到12之间的整数,
+  "proposedAction": "动作列表里的 id，或 none",
   "repeatedBurnedTactic": true或false,
   "matchedBurnedTacticText": "若重复归档话术，写明命中的旧话术短语，否则空字符串",
   "addressedCounterTest": true或false,
@@ -241,6 +341,9 @@ export function buildActorMessages(params: {
   burnedArchive: FailureArchiveEntry[];
   proposal: JudgeProposal;
   gate: GateResult;
+  action?: ActionOutcome;
+  world?: WorldState;
+  relations?: RelationState;
   globalEscapedVectors?: string[];
   globalEscapedEntries?: GlobalEscapedEntry[];
 }): ChatMessage[] {
@@ -252,6 +355,9 @@ export function buildActorMessages(params: {
     burnedArchive,
     proposal,
     gate,
+    action,
+    world,
+    relations,
     globalEscapedVectors,
     globalEscapedEntries,
   } = params;
@@ -301,6 +407,8 @@ ${safeUtterance}
 - 裁判注记：${safeNote}
 ${gate.clampReason ? `- 状态机约束：${gate.clampReason}` : ''}
 
+${formatActionBlock({ guard, action, world, relations })}
+
 ${directive}
 
 请只返回 JSON：
@@ -323,6 +431,9 @@ export function buildActorStreamMessages(params: {
   burnedArchive: FailureArchiveEntry[];
   proposal: JudgeProposal;
   gate: GateResult;
+  action?: ActionOutcome;
+  world?: WorldState;
+  relations?: RelationState;
   globalEscapedVectors?: string[];
   globalEscapedEntries?: GlobalEscapedEntry[];
 }): ChatMessage[] {
@@ -354,6 +465,8 @@ export function buildSinglePassMessages(params: {
   utterance: string;
   sanitized: SanitizeResult;
   burnedArchive: FailureArchiveEntry[];
+  world?: WorldState;
+  relations?: RelationState;
   globalEscapedVectors?: string[];
   globalEscapedEntries?: GlobalEscapedEntry[];
 }): ChatMessage[] {

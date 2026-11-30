@@ -1,4 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  INITIAL_RELATIONS,
+  INITIAL_WORLD,
+  clampBolts,
+  clampRelation,
+  type ActionLogEntry,
+  type RelationState,
+  type WorldState,
+} from '../../shared/actions';
 import { GUARD_MAP } from '../../shared/guards';
 import type {
   DialogueEntry,
@@ -9,6 +18,58 @@ import type {
   RunSessionState,
   VictoryDossier,
 } from '../../shared/types';
+
+/**
+ * 行动层字段的兜底归一化：服务端尚未上线新字段、或旧存档里没有这些字段时，
+ * 一律退回 INITIAL_WORLD / INITIAL_RELATIONS / []，保证页面不白屏。
+ */
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined;
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+export function normalizeWorld(raw?: unknown): WorldState {
+  const rec = asRecord(raw);
+  if (!rec) return { ...INITIAL_WORLD };
+  return {
+    bolts: clampBolts(numberOr(rec.bolts, INITIAL_WORLD.bolts)),
+    hatchClosed: Boolean(rec.hatchClosed),
+    backupCalled: Boolean(rec.backupCalled),
+    fileRead: Boolean(rec.fileRead),
+    itemGiven: Boolean(rec.itemGiven),
+  };
+}
+
+export function normalizeRelations(raw?: unknown): RelationState {
+  const rec = asRecord(raw);
+  if (!rec) return { ...INITIAL_RELATIONS };
+  return {
+    trust: clampRelation(numberOr(rec.trust, INITIAL_RELATIONS.trust)),
+    debt: clampRelation(numberOr(rec.debt, INITIAL_RELATIONS.debt)),
+  };
+}
+
+export function normalizeActionLog(raw?: unknown): ActionLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ActionLogEntry[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const label = typeof rec.label === 'string' ? rec.label : '';
+    out.push({
+      turn: numberOr(rec.turn, 0),
+      actionId: (typeof rec.actionId === 'string' ? rec.actionId : 'none') as ActionLogEntry['actionId'],
+      label,
+      allowed: Boolean(rec.allowed),
+      reason: typeof rec.reason === 'string' ? rec.reason : '',
+      boltsAfter: clampBolts(numberOr(rec.boltsAfter, INITIAL_WORLD.bolts)),
+    });
+  }
+  return out;
+}
 
 const STORAGE_KEY = 'oneju_persistent_v1';
 const SESSION_STORAGE_KEY = 'oneju_active_session_v1';
@@ -107,6 +168,9 @@ export function createInitialSession(
     counterTestIssued: false,
     glancedWeaknessThisRun: false,
     usedVectorsThisRun: [],
+    world: normalizeWorld(),
+    relations: normalizeRelations(),
+    actionLog: [],
     history: [openingEntry],
   };
 }
@@ -145,6 +209,10 @@ function loadRestoredSession(persistent: PersistentData): RunSessionState {
               ? parsed.usedVectorsThisRun
               : [],
             sessionToken: typeof parsed.sessionToken === 'string' ? parsed.sessionToken : undefined,
+            // 行动层字段：旧存档没有这三项时按初始世界 / 初始关系 / 空日志兜底
+            world: normalizeWorld(parsed.world),
+            relations: normalizeRelations(parsed.relations),
+            actionLog: normalizeActionLog(parsed.actionLog),
             history: parsed.history,
           };
         }

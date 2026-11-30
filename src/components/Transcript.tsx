@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { ActionLogEntry, Ending } from '../../shared/actions';
 import type {
   DialogueEntry,
   FailureArchiveEntry,
@@ -26,6 +27,10 @@ interface TranscriptProps {
   showPremise: boolean;
   latestFailure?: FailureArchiveEntry;
   decisiveLine?: string;
+  /** 差异化结局（标题 / 一句话 / 触发条件） */
+  ending?: Ending | null;
+  /** append-only 行动日志，供剖面面板逐条核对 */
+  actionLog?: ActionLogEntry[];
   onTypingChange?: (isTyping: boolean) => void;
   onOpenArchive: () => void;
   onToggleXray: () => void;
@@ -49,6 +54,8 @@ export function Transcript({
   showPremise,
   latestFailure,
   decisiveLine,
+  ending,
+  actionLog,
   onTypingChange,
   onOpenArchive,
   onToggleXray,
@@ -73,6 +80,10 @@ export function Transcript({
   const lastGuardAudit: TurnAudit | undefined = [...entries]
     .reverse()
     .find((e) => e.role === 'guard' && e.audit)?.audit;
+
+  const lastAuditedEntryId = [...entries]
+    .reverse()
+    .find((e) => e.role === 'guard' && e.audit)?.id;
 
   const lastArchived = archive[archive.length - 1];
   const latestEntry = entries[entries.length - 1];
@@ -175,7 +186,11 @@ export function Transcript({
                 />
               </p>
               {xrayEnabled && entry.audit && (isFinalLineFinished || !isLatest) && (
-                <JudgeXRayPanel audit={entry.audit} />
+                <JudgeXRayPanel
+                  audit={entry.audit}
+                  actionLog={actionLog}
+                  showActionLog={entry.id === lastAuditedEntryId}
+                />
               )}
             </article>
           );
@@ -196,6 +211,7 @@ export function Transcript({
             lastAudit={lastGuardAudit}
             latestFailure={latestFailure}
             decisiveLine={decisiveLine}
+            ending={ending}
             xrayEnabled={xrayEnabled}
             onToggleXray={onToggleXray}
             onRetry={onRetry}

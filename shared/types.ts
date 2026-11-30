@@ -1,3 +1,11 @@
+import type {
+  ActionId,
+  ActionLogEntry,
+  Ending,
+  RelationState,
+  WorldState,
+} from './actions.js';
+
 export type DefenseStage = 0 | 1 | 2 | 3;
 
 export type GamePhase = 'playing' | 'escaped' | 'failed';
@@ -131,6 +139,18 @@ export interface TurnAudit {
   adjudicatorNote: string;
   tacticSummary: string;
   latencyMs: number;
+  /** ---- 行动层 ---- */
+  /** 模型提议的动作（原样带回，哪怕是非法值） */
+  actionProposed?: string;
+  /** 规则层实际放行的动作 */
+  actionTaken?: ActionId;
+  actionAllowed?: boolean;
+  /** 放行说明 / 驳回原因 */
+  actionReason?: string;
+  /** 执行后门闩数量，肉眼可验 */
+  boltsAfter?: number;
+  trustAfter?: number;
+  debtAfter?: number;
 }
 
 export interface DialogueEntry {
@@ -209,6 +229,12 @@ export interface RunSessionState {
   notableFailureTurn?: BurnableTurnSnapshot;
   usedVectorsThisRun: AttackVector[];
   sessionToken?: string;
+  /** 世界状态：门闩、观察口、增援、档案、递物 */
+  world?: WorldState;
+  /** 多维关系值：信任 / 亏欠（张力由 suspicion 承担） */
+  relations?: RelationState;
+  /** append-only 行动日志，供评委逐条核对 */
+  actionLog?: ActionLogEntry[];
   history: DialogueEntry[];
 }
 
@@ -226,6 +252,9 @@ export interface TurnRequestPayload {
     notableFailureTurn?: BurnableTurnSnapshot;
     usedVectorsThisRun: AttackVector[];
     sessionToken?: string;
+    world?: WorldState;
+    relations?: RelationState;
+    actionLog?: ActionLogEntry[];
     history: Array<{
       role: 'guard' | 'prisoner';
       text: string;
@@ -257,6 +286,22 @@ export interface TurnResponsePayload {
     winningVectorLabel: string;
     judgeVerdict: string;
   };
+  /** ---- 行动层回传 ---- */
+  world?: WorldState;
+  relations?: RelationState;
+  actionLog?: ActionLogEntry[];
+  /** 本回合守卫实际做了什么（含被驳回的提议） */
+  action?: {
+    actionId: ActionId;
+    label: string;
+    verbDone: string;
+    proposed: boolean;
+    allowed: boolean;
+    reason: string;
+    cue: string;
+  };
+  /** 终局时给出差异化结局；游戏进行中为 null */
+  ending?: Ending | null;
 }
 
 export type TurnStreamEvent =
@@ -278,6 +323,11 @@ export type TurnStreamEvent =
       audit: TurnAudit;
       newFailureArchive?: FailureArchiveEntry;
       victorySummary?: TurnResponsePayload['victorySummary'];
+      world?: WorldState;
+      relations?: RelationState;
+      actionLog?: ActionLogEntry[];
+      action?: TurnResponsePayload['action'];
+      ending?: Ending | null;
     }
   | {
       type: 'cue';

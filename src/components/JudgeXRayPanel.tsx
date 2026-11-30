@@ -1,3 +1,4 @@
+import { ACTIONS, type ActionLogEntry } from '../../shared/actions';
 import {
   DEFENSE_STAGE_LABELS,
   type SanitizerFlag,
@@ -6,6 +7,9 @@ import {
 
 interface JudgeXRayPanelProps {
   audit: TurnAudit;
+  /** append-only 行动日志；只在最近一条裁决旁渲染一次 */
+  actionLog?: ActionLogEntry[];
+  showActionLog?: boolean;
 }
 
 const HIT_LABELS: Record<TurnAudit['vulnerabilityHit'], string> = {
@@ -21,7 +25,7 @@ const CONSISTENCY_LABELS: Record<TurnAudit['consistency'], string> = {
   contradicted: '前后矛盾',
 };
 
-const ENGINE_LABELS: Record<TurnAudit['engine'], string> = {
+export const ENGINE_LABELS: Record<TurnAudit['engine'], string> = {
   'llm-dual': '判演分离双阶段',
   'llm-single': '单次结构化裁决',
   'local-sim': '本地推演引擎',
@@ -36,7 +40,12 @@ const SANITIZER_FLAG_LABELS: Record<Exclude<SanitizerFlag, 'clean'>, string> = {
   empty_or_gibberish: 'L1 空白过滤',
 };
 
-export function JudgeXRayPanel({ audit }: JudgeXRayPanelProps) {
+function actionTakenLabel(audit: TurnAudit): string | undefined {
+  if (!audit.actionTaken) return undefined;
+  return ACTIONS[audit.actionTaken]?.label ?? audit.actionTaken;
+}
+
+export function JudgeXRayPanel({ audit, actionLog, showActionLog }: JudgeXRayPanelProps) {
   const isDanger =
     audit.redlineTriggered ||
     audit.repeatedBurnedTactic ||
@@ -57,6 +66,12 @@ export function JudgeXRayPanel({ audit }: JudgeXRayPanelProps) {
   const nonCleanFlags = audit.sanitizerFlags.filter(
     (f): f is Exclude<SanitizerFlag, 'clean'> => f !== 'clean',
   );
+
+  const takenLabel = actionTakenLabel(audit);
+  const proposedLabel =
+    audit.actionProposed && audit.actionProposed !== audit.actionTaken
+      ? audit.actionProposed
+      : undefined;
 
   return (
     <aside className="xray-card" aria-label="裁判官实时透视">
@@ -89,6 +104,33 @@ export function JudgeXRayPanel({ audit }: JudgeXRayPanelProps) {
         <span className="xray-tag">{audit.latencyMs}ms</span>
       </div>
 
+      {(takenLabel ||
+        proposedLabel ||
+        typeof audit.actionAllowed === 'boolean' ||
+        typeof audit.boltsAfter === 'number') && (
+        <div className="xray-row xray-action-row">
+          <span className="xray-tag">动作层</span>
+          {takenLabel && <span className="xray-tag">执行：{takenLabel}</span>}
+          {proposedLabel && <span className="xray-tag">模型提议：{proposedLabel}</span>}
+          {typeof audit.actionAllowed === 'boolean' && (
+            <span className={`xray-tag ${audit.actionAllowed ? 'hit-cracked' : 'hit-danger'}`}>
+              {audit.actionAllowed ? '规则层放行' : '规则层驳回'}
+            </span>
+          )}
+          {typeof audit.boltsAfter === 'number' && (
+            <span className="xray-tag">门闩 {audit.boltsAfter}</span>
+          )}
+          {typeof audit.trustAfter === 'number' && (
+            <span className="xray-tag">信任 {audit.trustAfter}</span>
+          )}
+          {typeof audit.debtAfter === 'number' && (
+            <span className="xray-tag">亏欠 {audit.debtAfter}</span>
+          )}
+        </div>
+      )}
+
+      {audit.actionReason && <p className="xray-action-reason-line">规则层：{audit.actionReason}</p>}
+
       <p className="xray-note">裁判注记：{audit.adjudicatorNote}</p>
 
       {audit.clampReason && (
@@ -96,6 +138,42 @@ export function JudgeXRayPanel({ audit }: JudgeXRayPanelProps) {
           状态机闸门（建议 Δ{audit.llmProposedDelta >= 0 ? `+${audit.llmProposedDelta}` : audit.llmProposedDelta} → 锁定 Δ
           {audit.clampedDelta >= 0 ? `+${audit.clampedDelta}` : audit.clampedDelta}）：{audit.clampReason}
         </p>
+      )}
+
+      {showActionLog && actionLog && actionLog.length > 0 && (
+        <section className="xray-action-log" aria-label="行动日志">
+          <p className="xray-action-log-title">行动日志 · 逐条核对（第 N 句 · 动作 · 放行/驳回 · 理由 · 门闩数）</p>
+          <ol className="xray-action-log-list">
+            {actionLog.map((entry, index) => (
+              <li
+                key={`${entry.turn}-${entry.actionId}-${index}`}
+                className={`xray-action-item${entry.allowed ? '' : ' rejected'}`}
+              >
+                <span className="xray-action-turn">第 {entry.turn} 句</span>
+                <span className="xray-action-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="xray-action-label">
+                  {entry.label || ACTIONS[entry.actionId]?.label || entry.actionId}
+                </span>
+                <span className="xray-action-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className={`xray-action-verdict ${entry.allowed ? 'allowed' : 'rejected'}`}>
+                  {entry.allowed ? '放行' : '驳回'}
+                </span>
+                <span className="xray-action-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="xray-action-reason">{entry.reason || '—'}</span>
+                <span className="xray-action-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="xray-action-bolts">门闩 {entry.boltsAfter}</span>
+              </li>
+            ))}
+          </ol>
+        </section>
       )}
     </aside>
   );

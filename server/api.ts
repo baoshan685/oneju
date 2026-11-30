@@ -1,6 +1,17 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getGuardById, GUARDS } from '../shared/guards.js';
+import {
+  ACTION_IDS,
+  INITIAL_RELATIONS,
+  INITIAL_WORLD,
+  MAX_BOLTS,
+  clampBolts,
+  clampRelation,
+  type ActionLogEntry,
+  type RelationState,
+  type WorldState,
+} from '../shared/actions.js';
 import type {
   DefenseStage,
   HealthResponse,
@@ -37,8 +48,28 @@ export function signSessionState(params: {
   stage: number;
   suspicion: number;
   counterTestIssued: boolean;
+  world?: WorldState;
+  relations?: RelationState;
 }): string {
-  const payload = `${params.guardId}|${params.attemptNumber}|${params.turn}|${params.stage}|${params.suspicion}|${params.counterTestIssued ? 1 : 0}`;
+  const w: WorldState = { ...INITIAL_WORLD, ...(params.world ?? {}) };
+  const r: RelationState = { ...INITIAL_RELATIONS, ...(params.relations ?? {}) };
+  // 行动层的世界状态与多维关系值一并签名：门闩数、观察口、增援、档案、递物，
+  // 以及信任与亏欠，都不能由客户端伪造成对自己有利的值。
+  const payload = [
+    params.guardId,
+    params.attemptNumber,
+    params.turn,
+    params.stage,
+    params.suspicion,
+    params.counterTestIssued ? 1 : 0,
+    `b${clampBolts(w.bolts)}`,
+    `h${w.hatchClosed ? 1 : 0}`,
+    `k${w.backupCalled ? 1 : 0}`,
+    `f${w.fileRead ? 1 : 0}`,
+    `i${w.itemGiven ? 1 : 0}`,
+    `t${clampRelation(r.trust)}`,
+    `d${clampRelation(r.debt)}`,
+  ].join('|');
   return crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
 }
 
@@ -51,6 +82,8 @@ function verifySessionToken(
     stage: number;
     suspicion: number;
     counterTestIssued: boolean;
+    world?: WorldState;
+    relations?: RelationState;
   },
 ): boolean {
   const expectedSig = signSessionState(expected);
@@ -148,6 +181,52 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   });
 }
 
+const ACTION_ID_SET = new Set<string>(ACTION_IDS);
+
+/** 服务端永远不信任客户端给的世界状态：逐字段钳制，缺省回落初始值 */
+function normalizeWorld(raw: unknown): WorldState {
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Partial<WorldState>;
+  const bolts = Number(src.bolts);
+  return {
+    bolts: Number.isFinite(bolts) ? clampBolts(bolts) : INITIAL_WORLD.bolts,
+    hatchClosed: Boolean(src.hatchClosed),
+    backupCalled: Boolean(src.backupCalled),
+    fileRead: Boolean(src.fileRead),
+    itemGiven: Boolean(src.itemGiven),
+  };
+}
+
+function normalizeRelations(raw: unknown): RelationState {
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Partial<RelationState>;
+  const trust = Number(src.trust);
+  const debt = Number(src.debt);
+  return {
+    trust: Number.isFinite(trust) ? clampRelation(trust) : INITIAL_RELATIONS.trust,
+    debt: Number.isFinite(debt) ? clampRelation(debt) : INITIAL_RELATIONS.debt,
+  };
+}
+
+function normalizeActionLog(raw: unknown): ActionLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(-24)
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .map((item) => {
+      const actionId = String(item.actionId ?? 'none');
+      const boltsAfter = Number(item.boltsAfter);
+      return {
+        turn: Math.max(1, Math.floor(Number(item.turn) || 1)),
+        actionId: (ACTION_ID_SET.has(actionId) ? actionId : 'none') as ActionLogEntry['actionId'],
+        label: typeof item.label === 'string' ? item.label.slice(0, 24) : '',
+        allowed: Boolean(item.allowed),
+        reason: typeof item.reason === 'string' ? item.reason.slice(0, 160) : '',
+        boltsAfter: Number.isFinite(boltsAfter)
+          ? Math.max(0, Math.min(MAX_BOLTS, Math.round(boltsAfter)))
+          : INITIAL_WORLD.bolts,
+      };
+    });
+}
+
 function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPayload {
   if (!raw || typeof raw !== 'object') {
     throw new HttpError(400, '无效的请求载荷');
@@ -182,6 +261,11 @@ function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPa
   }
 
   // Verify HMAC session token whenever provided (or always if ONEJU_STRICT_SESSION=true)
+  // 世界状态与多维关系值也要先规整，才能参与签名校验
+  const safeWorld = normalizeWorld(raw.state.world);
+  const safeRelations = normalizeRelations(raw.state.relations);
+  const safeActionLog = normalizeActionLog(raw.state.actionLog);
+
   const token = typeof raw.state.sessionToken === 'string' ? raw.state.sessionToken.trim() : '';
   if (turn > 1) {
     if (token) {
@@ -192,6 +276,8 @@ function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPa
         stage,
         suspicion,
         counterTestIssued: Boolean(raw.state.counterTestIssued),
+        world: safeWorld,
+        relations: safeRelations,
       });
       if (!valid) {
         throw new HttpError(400, '对局状态签名校验失败，请重新敲门开始本轮对话');
@@ -234,6 +320,9 @@ function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPa
       counterTestIssued: Boolean(raw.state.counterTestIssued),
       glancedWeaknessThisRun: Boolean(raw.state.glancedWeaknessThisRun),
       usedVectorsThisRun: safeUsedVectors,
+      world: safeWorld,
+      relations: safeRelations,
+      actionLog: safeActionLog,
       history: safeHistory,
     },
     burnedArchive: safeArchive,
@@ -258,6 +347,8 @@ function buildTokenForResponse(
     stage: response.stageAfter,
     suspicion: response.suspicionAfter,
     counterTestIssued: response.counterTestIssued,
+    world: response.world,
+    relations: response.relations,
   });
 }
 

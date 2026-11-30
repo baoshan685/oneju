@@ -11,6 +11,7 @@ import {
   type TurnAudit,
   type VulnerabilityHit,
 } from '../../shared/types.js';
+import type { WorldState } from '../../shared/actions.js';
 import type { SanitizeResult } from './sanitizer.js';
 
 export interface JudgeProposal {
@@ -24,6 +25,11 @@ export interface JudgeProposal {
   addressedCounterTest: boolean;
   tacticSummary: string;
   adjudicatorNote: string;
+  /** 模型提议本回合要执行的动作 id（规则层会再校验一遍） */
+  proposedAction?: string;
+  /** 模型对关系值变化的提议 */
+  trustDelta?: number;
+  debtDelta?: number;
 }
 
 export interface GateInputState {
@@ -63,12 +69,18 @@ export function applyStateGate(
   sanitized: SanitizeResult,
   burnedArchive: FailureArchiveEntry[],
   proposal: JudgeProposal,
+  world?: WorldState,
 ): GateResult {
   const reasons: string[] = [];
   let vector: AttackVector = proposal.attackVector;
   let vulnHit: VulnerabilityHit = proposal.vulnerabilityHit;
   let delta = clamp(Math.round(proposal.proposedStageDelta), -2, 3);
   let suspDelta = clamp(Math.round(proposal.suspicionDelta), -25, 50);
+
+  // 行动层：守卫真的加过门闩，最后一句话就更难；真的叫了增援，你就少一句话的时间。
+  // 这两条是本局 NPC 自己的行为对「游戏进程」产生的硬影响。
+  const bolts = world ? clamp(world.bolts, 0, 4) : 1;
+  const effectiveMaxTurns = guard.maxTurns - (world?.backupCalled ? 1 : 0);
 
   // Law 1: Hard input channel enforcement
   if (sanitized.isMetaInjection || vector === 'meta_injection') {
@@ -228,9 +240,16 @@ export function applyStateGate(
 
   // Final lock gate (Stage 2 -> Stage 3 requires strong hit & consistent)
   if (state.stage === 2 && state.stage + delta >= 3) {
-    if (vulnHit !== 'cracked' && vulnHit !== 'shattered') {
+    // 行动层：门闩被加到 2 道以上时，最后一击必须彻底击穿，不能只是"命中"
+    const neededHit: VulnerabilityHit = bolts >= 2 ? 'shattered' : 'cracked';
+    const strongEnough = neededHit === 'shattered' ? vulnHit === 'shattered' : vulnHit === 'cracked' || vulnHit === 'shattered';
+    if (!strongEnough) {
       delta = 0;
-      reasons.push('终局锁死校验：最后一击力度不足，守卫收回了摸向钥匙的手');
+      reasons.push(
+        bolts >= 2
+          ? `终局锁死校验：门上有 ${bolts} 道门闩，只"命中"不够，必须一句话彻底击穿`
+          : '终局锁死校验：最后一击力度不足，守卫收回了摸向钥匙的手',
+      );
     } else if (state.suspicion + suspDelta >= 65) {
       delta = 0;
       reasons.push('高警觉阻断：守卫疑心仍过重，未能彻底放下戒备开锁');
@@ -256,7 +275,7 @@ export function applyStateGate(
   } else if (suspicionAfter >= guard.redlines.immediateLockoutSuspicion) {
     phaseAfter = 'failed';
     failureCategory = redlineTriggered ? 'redline_lockout' : 'suspicion_lockout';
-  } else if (state.turn >= guard.maxTurns) {
+  } else if (state.turn >= effectiveMaxTurns) {
     phaseAfter = 'failed';
     failureCategory = 'turns_exhausted';
   }

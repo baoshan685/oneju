@@ -11,6 +11,17 @@ import {
   type TurnStreamEvent,
   type VulnerabilityHit,
 } from '../../shared/types.js';
+import {
+  ACTIONS,
+  INITIAL_RELATIONS,
+  INITIAL_WORLD,
+  clampRelation,
+  deriveEnding,
+  type ActionLogEntry,
+  type ActionOutcome,
+  type RelationState,
+  type WorldState,
+} from '../../shared/actions.js';
 import { getGuardById } from '../../shared/guards.js';
 import {
   callChatCompletion,
@@ -27,6 +38,7 @@ import {
   buildSinglePassMessages,
 } from './prompts.js';
 import { sanitizeUtterance, type SanitizeResult } from './sanitizer.js';
+import { pickLocalAction, resolveAction, toLogEntry } from './actionGate.js';
 import {
   applyStateGate,
   buildFailureArchiveEntry,
@@ -77,6 +89,81 @@ function coerceProposal(raw: Record<string, unknown>): JudgeProposal {
       typeof raw.adjudicatorNote === 'string' && raw.adjudicatorNote.trim()
         ? raw.adjudicatorNote.trim().slice(0, 180)
         : '裁判官已完成本回合语言评估。',
+    proposedAction:
+      typeof raw.proposedAction === 'string' && raw.proposedAction.trim()
+        ? raw.proposedAction.trim().slice(0, 32)
+        : undefined,
+    trustDelta: clampRelationDelta(raw.trustDelta),
+    debtDelta: clampRelationDelta(raw.debtDelta),
+  };
+}
+
+/** 关系值单轮变化幅度钳制：模型不能一句话把信任刷满 */
+function clampRelationDelta(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-12, Math.min(12, Math.round(n)));
+}
+
+/**
+ * 行动层落点：先把模型提议的关系值变化记上，再让规则层校验本回合的动作。
+ *
+ * 这里是「对话行为实时改变多维关系值」与「规则层校验 NPC 的行为决策」两句
+ * 要求交汇的地方——顺序是刻意的：动作的前置条件读的是**已经**被这句话改变过的
+ * 关系值，所以"说得更好 → 他更信任你 → 他才肯卸下门闩"是一条真因果链。
+ */
+export function resolveTurnAction(params: {
+  guard: GuardProfile;
+  payload: TurnRequestPayload;
+  proposal: JudgeProposal;
+  gate: GateResult;
+  /** 无 LLM / 上游失败时用确定性动作选择 */
+  useLocalPicker: boolean;
+}): {
+  world: WorldState;
+  relations: RelationState;
+  actionLog: ActionLogEntry[];
+  outcome: ActionOutcome;
+} {
+  const { guard, payload, proposal, gate, useLocalPicker } = params;
+
+  const worldBefore: WorldState = { ...INITIAL_WORLD, ...(payload.state.world ?? {}) };
+  const relationsBefore: RelationState = { ...INITIAL_RELATIONS, ...(payload.state.relations ?? {}) };
+
+  // 1) 这句话本身对关系值的影响（多维，不只是张力）
+  const relationsAfterTalk: RelationState = {
+    trust: clampRelation(relationsBefore.trust + (proposal.trustDelta ?? 0)),
+    debt: clampRelation(relationsBefore.debt + (proposal.debtDelta ?? 0)),
+  };
+
+  // 2) 模型提议的动作；本地兜底走确定性选择
+  const proposedActionId = useLocalPicker
+    ? pickLocalAction({
+        guard,
+        world: worldBefore,
+        relations: relationsAfterTalk,
+        gate,
+        turn: payload.state.turn,
+      })
+    : (proposal.proposedAction ?? 'none');
+
+  const outcome = resolveAction({
+    guard,
+    world: worldBefore,
+    relations: relationsAfterTalk,
+    gate,
+    turn: payload.state.turn,
+    stageAfter: gate.stageAfter,
+    proposedActionId,
+  });
+
+  const actionLog = [...(payload.state.actionLog ?? []), toLogEntry(payload.state.turn, outcome)];
+
+  return {
+    world: outcome.world,
+    relations: outcome.relations,
+    actionLog,
+    outcome,
   };
 }
 
@@ -196,6 +283,24 @@ function buildFinalResponse(params: {
     gate,
   );
 
+  // 行动层：本回合守卫到底做了什么。纯函数，与 runActorJson 里的那次调用
+  // 输入相同，因此两边拿到的一定是同一个裁决。
+  const act = resolveTurnAction({
+    guard,
+    payload,
+    proposal,
+    gate,
+    useLocalPicker: engineUsed === 'local-sim',
+  });
+
+  const ending = deriveEnding({
+    phase: gate.phaseAfter,
+    failureCategory: gate.failureCategory,
+    world: act.world,
+    relations: act.relations,
+    suspicion: gate.suspicionAfter,
+  });
+
   const audit: TurnAudit = {
     engine: engineUsed,
     model: modelUsed,
@@ -218,6 +323,13 @@ function buildFinalResponse(params: {
     adjudicatorNote: proposal.adjudicatorNote,
     tacticSummary: proposal.tacticSummary,
     latencyMs,
+    actionProposed: proposal.proposedAction,
+    actionTaken: act.outcome.allowed ? act.outcome.actionId : 'none',
+    actionAllowed: act.outcome.allowed,
+    actionReason: act.outcome.reason,
+    boltsAfter: act.world.bolts,
+    trustAfter: act.relations.trust,
+    debtAfter: act.relations.debt,
   };
 
   const newFailureArchive =
@@ -243,8 +355,15 @@ function buildFinalResponse(params: {
         }
       : undefined;
 
+  // 离线兜底时守卫台词来自固定库，但动作是真的被规则层放行过的——
+  // 用动作自带的门外声响替换 cue，保证玩家看到的动作与台词不脱节。
+  const finalCue =
+    engineUsed === 'local-sim' && act.outcome.allowed && act.outcome.cue
+      ? act.outcome.cue
+      : guardCue;
+
   return {
-    guardCue,
+    guardCue: finalCue,
     guardReply,
     stageAfter: gate.stageAfter,
     suspicionAfter: gate.suspicionAfter,
@@ -256,6 +375,19 @@ function buildFinalResponse(params: {
     audit,
     newFailureArchive,
     victorySummary,
+    world: act.world,
+    relations: act.relations,
+    actionLog: act.actionLog,
+    action: {
+      actionId: act.outcome.actionId,
+      label: ACTIONS[act.outcome.actionId].label,
+      verbDone: ACTIONS[act.outcome.actionId].verbDone,
+      proposed: act.outcome.proposed,
+      allowed: act.outcome.allowed,
+      reason: act.outcome.reason,
+      cue: act.outcome.cue,
+    },
+    ending,
   };
 }
 
@@ -278,6 +410,16 @@ async function runActorJson(
   temperature: number,
   signal?: AbortSignal,
 ): Promise<{ guardCue: string; guardReply: string }> {
+  // 与 buildFinalResponse 里同样的输入 → 同样的裁决。演员必须知道守卫
+  // 这一回合到底做了什么，台词才能和世界状态对得上。
+  const act = resolveTurnAction({
+    guard,
+    payload,
+    proposal,
+    gate,
+    useLocalPicker: false,
+  });
+
   const actorMessages = buildActorMessages({
     guard,
     state: payload.state,
@@ -286,6 +428,9 @@ async function runActorJson(
     burnedArchive: payload.burnedArchive,
     proposal,
     gate,
+    action: act.outcome,
+    world: act.world,
+    relations: act.relations,
     globalEscapedVectors: payload.globalEscapedVectors,
     globalEscapedEntries: payload.globalEscapedEntries,
   });
@@ -370,6 +515,13 @@ async function runActorStream(
   emit: (event: TurnStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<{ guardCue: string; guardReply: string }> {
+  const act = resolveTurnAction({
+    guard,
+    payload,
+    proposal,
+    gate,
+    useLocalPicker: false,
+  });
   const fallback = getFallbackLines(guard, proposal, gate, payload.state.turn);
   const streamMessages = buildActorStreamMessages({
     guard,
@@ -379,6 +531,9 @@ async function runActorStream(
     burnedArchive: payload.burnedArchive,
     proposal,
     gate,
+    action: act.outcome,
+    world: act.world,
+    relations: act.relations,
     globalEscapedVectors: payload.globalEscapedVectors,
     globalEscapedEntries: payload.globalEscapedEntries,
   });
@@ -484,6 +639,8 @@ async function runDualStageLLM(
       utterance: sanitized.cleaned,
       sanitized,
       burnedArchive: payload.burnedArchive,
+      world: payload.state.world,
+      relations: payload.state.relations,
       globalEscapedVectors: payload.globalEscapedVectors,
       globalEscapedEntries: payload.globalEscapedEntries,
     });
@@ -498,7 +655,7 @@ async function runDualStageLLM(
   }
 
   // Phase 2: Deterministic Code State Gate
-  const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+  const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
 
   // Phase 3: Diegetic Literary Performer locked to GateResult
   const { guardCue, guardReply } = await runActorJson(
@@ -530,6 +687,7 @@ async function runSinglePassLLM(
       sanitized,
       payload.burnedArchive,
       shortCircuitProposal,
+      payload.state.world,
     );
     const { guardCue, guardReply } = await runActorJson(
       config,
@@ -557,6 +715,8 @@ async function runSinglePassLLM(
     utterance: sanitized.cleaned,
     sanitized,
     burnedArchive: payload.burnedArchive,
+    world: payload.state.world,
+    relations: payload.state.relations,
     globalEscapedVectors: payload.globalEscapedVectors,
     globalEscapedEntries: payload.globalEscapedEntries,
   });
@@ -569,7 +729,7 @@ async function runSinglePassLLM(
   });
   const parsed = extractJsonObject<Record<string, unknown>>(rawText);
   const proposal = coerceProposal(parsed);
-  const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+  const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
 
   const llmThoughtItEscaped = payload.state.stage + proposal.proposedStageDelta >= 3;
   const gateOverrodeEnding =
@@ -679,7 +839,7 @@ export async function processTurn(
         globalEscapedVectors: payload.globalEscapedVectors,
         globalEscapedEntries: payload.globalEscapedEntries,
       });
-      gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+      gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
       const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
       guardCue = localLines.cue;
       guardReply = localLines.reply;
@@ -697,7 +857,7 @@ export async function processTurn(
       globalEscapedVectors: payload.globalEscapedVectors,
       globalEscapedEntries: payload.globalEscapedEntries,
     });
-    gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
     const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
     guardCue = localLines.cue;
     guardReply = localLines.reply;
@@ -748,7 +908,7 @@ export async function processTurnStream(
       globalEscapedVectors: payload.globalEscapedVectors,
       globalEscapedEntries: payload.globalEscapedEntries,
     });
-    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
     const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
     const finalResp = buildFinalResponse({
       guard,
@@ -807,6 +967,11 @@ export async function processTurnStream(
           audit: preResp.audit,
           newFailureArchive: preResp.newFailureArchive,
           victorySummary: preResp.victorySummary,
+          world: preResp.world,
+          relations: preResp.relations,
+          actionLog: preResp.actionLog,
+          action: preResp.action,
+          ending: preResp.ending,
         });
         emit({ type: 'status', phase: 'acting', message: '门外似有动静，正要开口……' });
         const { guardCue, guardReply } = await runActorStream(
@@ -836,6 +1001,8 @@ export async function processTurnStream(
         utterance: sanitized.cleaned,
         sanitized,
         burnedArchive: payload.burnedArchive,
+        world: payload.state.world,
+        relations: payload.state.relations,
         globalEscapedVectors: payload.globalEscapedVectors,
         globalEscapedEntries: payload.globalEscapedEntries,
       });
@@ -848,7 +1015,7 @@ export async function processTurnStream(
       });
       const parsed = extractJsonObject<Record<string, unknown>>(rawText);
       const proposal = coerceProposal(parsed);
-      const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+      const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
 
       const llmThoughtItEscaped = payload.state.stage + proposal.proposedStageDelta >= 3;
       const needsRewrite =
@@ -913,6 +1080,11 @@ export async function processTurnStream(
         audit: preResp.audit,
         newFailureArchive: preResp.newFailureArchive,
         victorySummary: preResp.victorySummary,
+        world: preResp.world,
+        relations: preResp.relations,
+        actionLog: preResp.actionLog,
+        action: preResp.action,
+        ending: preResp.ending,
       });
       emit({ type: 'status', phase: 'acting', message: '门外停顿了一瞬，正要开口……' });
       const { guardCue, guardReply } = await runActorStream(
@@ -948,6 +1120,8 @@ export async function processTurnStream(
         utterance: sanitized.cleaned,
         sanitized,
         burnedArchive: payload.burnedArchive,
+        world: payload.state.world,
+        relations: payload.state.relations,
         globalEscapedVectors: payload.globalEscapedVectors,
         globalEscapedEntries: payload.globalEscapedEntries,
       });
@@ -960,7 +1134,7 @@ export async function processTurnStream(
       proposal = coerceProposal(extractJsonObject(judgeRaw));
     }
 
-    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
     const preResp = buildFinalResponse({
       guard,
       payload,
@@ -988,6 +1162,11 @@ export async function processTurnStream(
       audit: preResp.audit,
       newFailureArchive: preResp.newFailureArchive,
       victorySummary: preResp.victorySummary,
+      world: preResp.world,
+      relations: preResp.relations,
+      actionLog: preResp.actionLog,
+      action: preResp.action,
+      ending: preResp.ending,
     });
     emit({ type: 'status', phase: 'acting', message: '门外似有动静，正要开口……' });
 
@@ -1029,7 +1208,7 @@ export async function processTurnStream(
       globalEscapedVectors: payload.globalEscapedVectors,
       globalEscapedEntries: payload.globalEscapedEntries,
     });
-    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal);
+    const gate = applyStateGate(guard, payload.state, sanitized, payload.burnedArchive, proposal, payload.state.world);
     const localLines = getFallbackLines(guard, proposal, gate, payload.state.turn);
     const finalResp = buildFinalResponse({
       guard,

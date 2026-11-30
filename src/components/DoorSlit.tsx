@@ -16,6 +16,8 @@ interface DoorSlitProps {
   isThinking: boolean;
   tensionPulse: boolean;
   showTelemetry: boolean;
+  /** 守卫把观察口合死了：读不到表情，也不该再看得清他 */
+  hatchClosed?: boolean;
 }
 
 export function DoorSlit({
@@ -27,6 +29,7 @@ export function DoorSlit({
   isThinking,
   tensionPulse,
   showTelemetry,
+  hatchClosed = false,
 }: DoorSlitProps) {
   const isVoidDark = guard.id === 'warden0' && stage === 0 && phase === 'playing';
   const highSuspicion = suspicion >= Math.round(guard.redlines.immediateLockoutSuspicion * 0.72);
@@ -39,7 +42,10 @@ export function DoorSlit({
   const casingClass = `slit-casing${phase === 'failed' ? ' slammed' : ''}${phase === 'escaped' ? ' opened' : ''}${tensionPulse ? ' tension-pulse' : ''}`;
 
   return (
-    <header className={`door-slit-region ${phase}`} aria-label="铁门观察口状态">
+    <header
+      className={`door-slit-region ${phase}${hatchClosed ? ' hatch-closed' : ''}`}
+      aria-label="铁门观察口状态"
+    >
       <div className="door-scene" aria-hidden="true">
         <img
           className="door-scene-image"
@@ -69,6 +75,9 @@ export function DoorSlit({
           <span className="slit-guard-archetype">（{guard.archetype}）</span>
         </span>
 
+        {hatchClosed && phase === 'playing' && (
+          <span className="slit-status-hatch">观察口合死 · 读不到他的表情</span>
+        )}
         {phase === 'playing' && (
           <div
             className="chance-dots"
