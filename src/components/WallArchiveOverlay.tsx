@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { FailureArchiveEntry, GuardProfile } from '../../shared/types';
+import { getChenStallLabel } from '../state/chenOnboarding';
 
 interface WallArchiveOverlayProps {
   guard: GuardProfile;
@@ -55,6 +56,11 @@ export function WallArchiveOverlay({
                   <p className="archive-quote">“{entry.keyQuote}”</p>
                   <p className="archive-reason">{entry.failureReason}</p>
                   {entry.glancedHint && <p className="archive-hint">{entry.glancedHint}</p>}
+                  {guard.id === 'chen' && getChenStallLabel(entry) && (
+                    <p className="archive-hint" style={{ color: 'rgba(217, 182, 117, 0.88)' }}>
+                      卡点：{getChenStallLabel(entry)}
+                    </p>
+                  )}
                 </article>
               ))}
             </div>

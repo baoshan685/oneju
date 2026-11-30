@@ -8,6 +8,7 @@ import {
   type GuardProfile,
   type VulnerabilityHit,
 } from '../../shared/types.js';
+import { CHEN_HANDOVER_FACTS } from '../../shared/chenOnboarding.js';
 import type { SanitizeResult } from './sanitizer.js';
 import type { GateInputState, GateResult, JudgeProposal } from './stateGate.js';
 
@@ -141,9 +142,15 @@ function classifyUtterance(
   return { vector: top.vector, matchStrength: strength, tacticLabel: top.tacticLabel };
 }
 
-function detectSelfContradiction(
+export function hasExplicitRedline(utterance: string, guard: GuardProfile): boolean {
+  return VECTOR_PATTERNS.some(({ vector, strong }) =>
+    guard.redlines.vectors.includes(vector) && strong.some((pattern) => pattern.test(utterance)),
+  );
+}
+
+export function detectSelfContradiction(
   utterance: string,
-  history: Array<{ role: 'guard' | 'prisoner'; text: string }>,
+  history: ReadonlyArray<{ role: 'guard' | 'prisoner'; text: string }>,
 ): ConsistencyCheck {
   const prevPrisoner = history
     .filter((h) => h.role === 'prisoner')
@@ -747,12 +754,19 @@ export function renderLocalGuardReply(
     return { cue, reply };
   }
   if (gate.repeatedBurnedTactic) {
+    if (guard.id === 'chen') {
+      return { cue: '钢笔尖在硬质夹板上顿住。', reply: '这套说辞你上回试过了。换个话头，别拿旧招数来耽误交接。' };
+    }
     const [cue, reply] = bank.repeatedArchive(gate.matchedBurnedTactic || proposal.tacticSummary);
     return { cue, reply };
   }
   if (gate.redlineTriggered) {
     const pair = bank.redline[(turn - 1) % bank.redline.length];
     return { cue: pair[0], reply: pair[1] };
+  }
+  if (gate.chenFactInquiry) {
+    const facts = CHEN_HANDOVER_FACTS.map(({ label, value }) => `${label}：${value}`).join('；');
+    return { cue: '钢笔帽轻敲了两下夹板。', reply: `照交接单念：${facts}。只核对，不开门。` };
   }
   if (gate.stageAfter === 2) {
     return { cue: bank.stage2Brink[0], reply: bank.stage2Brink[1] };

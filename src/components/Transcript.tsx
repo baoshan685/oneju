@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import type { ActionLogEntry, Ending } from '../../shared/actions';
 import type {
   DialogueEntry,
@@ -8,6 +8,8 @@ import type {
   GuardProfile,
   TurnAudit,
 } from '../../shared/types';
+import { getChenStallLabel } from '../state/chenOnboarding';
+import { ChenHandover } from './ChenHandover';
 import { JudgeXRayPanel } from './JudgeXRayPanel';
 import { TypewriterText } from './TypewriterText';
 import { VerdictEpilogue } from './VerdictEpilogue';
@@ -26,6 +28,7 @@ interface TranscriptProps {
   xrayEnabled: boolean;
   showPremise: boolean;
   latestFailure?: FailureArchiveEntry;
+  chenFailureStallLabel?: string;
   decisiveLine?: string;
   /** 差异化结局（标题 / 一句话 / 触发条件） */
   ending?: Ending | null;
@@ -53,6 +56,7 @@ export function Transcript({
   xrayEnabled,
   showPremise,
   latestFailure,
+  chenFailureStallLabel,
   decisiveLine,
   ending,
   actionLog,
@@ -64,12 +68,14 @@ export function Transcript({
   onOpenCorridor,
 }: TranscriptProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const lastEntryId = entries[entries.length - 1]?.id;
+  const isChen = guard.id === 'chen';
+  const latestEntry = isChen ? [...entries].reverse().find((entry) => entry.role !== 'system') : entries.at(-1);
+  const lastEntryId = latestEntry?.id;
   const [completedEntryId, setCompletedEntryId] = useState<string | undefined>(undefined);
 
   const scrollToBottom = () => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || (isChen && el.contains(document.activeElement))) return;
     el.scrollTop = el.scrollHeight;
   };
 
@@ -85,8 +91,10 @@ export function Transcript({
     .reverse()
     .find((e) => e.role === 'guard' && e.audit)?.id;
 
-  const lastArchived = archive[archive.length - 1];
-  const latestEntry = entries[entries.length - 1];
+  const lastArchived = archive.at(-1);
+  const chenRetryLabel = isChen && phase === 'playing' && turnsTaken === 0 && lastArchived
+    ? getChenStallLabel(lastArchived) ?? '旧刻痕未记录'
+    : undefined;
   const isStreamingLatest = Boolean(streamingEntryId && latestEntry?.id === streamingEntryId);
   const isFinalLineFinished =
     !latestEntry ||
@@ -120,22 +128,12 @@ export function Transcript({
           </div>
         )}
 
-        {archive.length > 0 && (
-          <div
-            className="wall-scratch-banner"
-            onClick={onOpenArchive}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onOpenArchive();
-              }
-            }}
-          >
+        {lastArchived && (
+          <button type="button" className="wall-scratch-banner" onClick={onOpenArchive}>
             墙上刻痕（{archive.length}）：{guard.name}记住了你上次失效的【{lastArchived.tacticUsed}
             】——别再复用同一套说辞。
-          </div>
+            {chenRetryLabel && <span className="chen-retry-hint">上次卡点：{chenRetryLabel}</span>}
+          </button>
         )}
 
         {entries.map((entry, idx) => {
@@ -160,6 +158,7 @@ export function Transcript({
           }
 
           if (entry.role === 'system') {
+            if (isChen && entry.turn === latestEntry?.turn && !isFinalLineFinished) return null;
             return (
               <article key={entry.id} className="entry-block">
                 <p className="entry-system-text">{entry.text}</p>
@@ -168,31 +167,34 @@ export function Transcript({
           }
 
           return (
-            <article key={entry.id} className={`entry-block${isPast ? ' past' : ''}`}>
-              {entry.cue && <p className="entry-guard-cue">{entry.cue}</p>}
-              <p className="entry-guard-text">
-                <TypewriterText
-                  text={entry.text}
-                  cadenceMs={guard.typewriterCadenceMs}
-                  voiceTone={guard.voiceTone}
-                  instant={!isLatest}
-                  streaming={isStreamingThis}
-                  skipSignal={isLatest ? skipSignal : 0}
-                  onProgress={scrollToBottom}
-                  onComplete={() => {
-                    setCompletedEntryId(entry.id);
-                    scrollToBottom();
-                  }}
-                />
-              </p>
-              {xrayEnabled && entry.audit && (isFinalLineFinished || !isLatest) && (
-                <JudgeXRayPanel
-                  audit={entry.audit}
-                  actionLog={actionLog}
-                  showActionLog={entry.id === lastAuditedEntryId}
-                />
-              )}
-            </article>
+            <Fragment key={entry.id}>
+              <article className={`entry-block${isPast ? ' past' : ''}`}>
+                {entry.cue && <p className="entry-guard-cue">{entry.cue}</p>}
+                <p className="entry-guard-text">
+                  <TypewriterText
+                    text={entry.text}
+                    cadenceMs={guard.typewriterCadenceMs}
+                    voiceTone={guard.voiceTone}
+                    instant={!isLatest}
+                    streaming={isStreamingThis}
+                    skipSignal={isLatest ? skipSignal : 0}
+                    onProgress={scrollToBottom}
+                    onComplete={() => {
+                      setCompletedEntryId(entry.id);
+                      scrollToBottom();
+                    }}
+                  />
+                </p>
+                {xrayEnabled && entry.audit && (isFinalLineFinished || !isLatest) && (
+                  <JudgeXRayPanel
+                    audit={entry.audit}
+                    actionLog={actionLog}
+                    showActionLog={entry.id === lastAuditedEntryId}
+                  />
+                )}
+              </article>
+              {isChen && entry.turn === 0 && <ChenHandover />}
+            </Fragment>
           );
         })}
 
@@ -210,6 +212,7 @@ export function Transcript({
             turnsTaken={turnsTaken}
             lastAudit={lastGuardAudit}
             latestFailure={latestFailure}
+            chenFailureStallLabel={chenFailureStallLabel}
             decisiveLine={decisiveLine}
             ending={ending}
             xrayEnabled={xrayEnabled}

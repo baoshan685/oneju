@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { INITIAL_WORLD, clampBolts, type Ending, type WorldState } from '../shared/actions';
+import { CHEN_ONBOARDING } from '../shared/chenOnboarding';
 import { GUARDS } from '../shared/guards';
 import type {
   DialogueEntry,
@@ -20,8 +21,12 @@ import { Transcript } from './components/Transcript';
 import { WallArchiveOverlay } from './components/WallArchiveOverlay';
 import { WhisperBar } from './components/WhisperBar';
 import { WorldBar } from './components/WorldBar';
+import { ChenHandover } from './components/ChenHandover';
 import { buildActionSystemLine } from './state/actionNarration';
+import { getChenOnboardingProgress, getChenStallLabel, getChenStallPoint, withChenStallPoint } from './state/chenOnboarding';
+import { describeEngineStatus, findLastTurnAudit } from './state/turnEngine';
 import {
+  createInitialSession,
   normalizeActionLog,
   normalizeRelations,
   normalizeWorld,
@@ -82,6 +87,7 @@ export function App() {
     setIsThinking(false);
     setThinkingCueText(undefined);
     setStreamingEntryId(undefined);
+    setIsGuardTyping(false);
   }, []);
 
   useEffect(() => {
@@ -168,6 +174,7 @@ export function App() {
         stageAfter: TurnResponsePayload['stageAfter'];
         phaseAfter: TurnResponsePayload['phaseAfter'];
         audit: TurnAudit;
+        chenStallPoint?: ReturnType<typeof getChenStallPoint>;
         newFailureArchive?: FailureArchiveEntry;
         victorySummary?: TurnResponsePayload['victorySummary'];
       },
@@ -193,8 +200,11 @@ export function App() {
         setSlamShake(true);
         window.setTimeout(() => setSlamShake(false), 300);
         if (outcome.newFailureArchive) {
-          setLatestFailure(outcome.newFailureArchive);
-          appendFailureArchive(outcome.newFailureArchive);
+          const archived = outcome.chenStallPoint
+            ? withChenStallPoint(outcome.newFailureArchive, outcome.chenStallPoint)
+            : outcome.newFailureArchive;
+          setLatestFailure(archived);
+          appendFailureArchive(archived);
         }
       } else if (outcome.stageAfter > stageBefore) {
         soundEngine.playBoltLoosen(outcome.stageAfter === 2 ? 2 : 1);
@@ -241,6 +251,7 @@ export function App() {
       const previousSession = session;
       const previousFailure = latestFailure;
       const previousDecisive = decisiveLine;
+      const previousEnding = ending;
       const startedFreshAfterEnding = session.phase !== 'playing';
       const bumpedAttemptOnSuccess = session.phase === 'failed';
 
@@ -251,32 +262,7 @@ export function App() {
         const nextAttempt = bumpedAttemptOnSuccess
           ? session.attemptNumber + 1
           : session.attemptNumber;
-        const freshOpen: DialogueEntry = {
-          id: `open-quick-${currentGuard.id}-${nextAttempt}-${Date.now()}`,
-          role: 'guard',
-          cue: currentGuard.openingCue,
-          text:
-            activeArchive.length > 0 && nextAttempt > 1
-              ? currentGuard.retryOpenings[(nextAttempt - 2) % currentGuard.retryOpenings.length]
-              : currentGuard.openingLine,
-          turn: 0,
-          stageAfter: 0,
-        };
-        activeSession = {
-          guardId: currentGuard.id,
-          attemptNumber: nextAttempt,
-          turn: 0,
-          stage: 0,
-          suspicion: 0,
-          phase: 'playing',
-          counterTestIssued: false,
-          glancedWeaknessThisRun: false,
-          usedVectorsThisRun: [],
-          world: normalizeWorld(),
-          relations: normalizeRelations(),
-          actionLog: [],
-          history: [freshOpen],
-        };
+        activeSession = createInitialSession(currentGuard.id, nextAttempt, activeArchive);
         setLatestFailure(undefined);
         setDecisiveLine(undefined);
         setEnding(null);
@@ -306,20 +292,11 @@ export function App() {
       setIsThinking(true);
       setThinkingCueText(currentGuard.thinkingCue);
 
-      let verdictApplied = false;
-      let attemptPersisted = false;
       let streamedCue = '';
       let streamedText = '';
-      // 流式路径里 verdict 事件同样带 world / relations / action / ending，先存下来
+      // The interim verdict can update telemetry, but only a completed turn is saved or labelled.
       let streamedWorld: WorldState | undefined;
       let streamedAction: TurnResponsePayload['action'] | undefined;
-
-      const ensureAttemptPersisted = () => {
-        if (bumpedAttemptOnSuccess && !attemptPersisted) {
-          attemptPersisted = true;
-          setAttemptNumber(currentGuard.id, activeSession.attemptNumber);
-        }
-      };
 
       try {
         const response = await submitTurnStream(
@@ -362,36 +339,16 @@ export function App() {
             },
             onVerdict: (verdict) => {
               if (mySeq !== requestSeqRef.current) return;
-              verdictApplied = true;
-              ensureAttemptPersisted();
-
               if (verdict.world) streamedWorld = verdict.world;
               if (verdict.action) streamedAction = verdict.action;
-              if (verdict.ending !== undefined) setEnding(verdict.ending ?? null);
 
               setSession((prev) => ({
                 ...prev,
-                turn: nextTurn,
                 stage: verdict.stageAfter,
                 suspicion: verdict.suspicionAfter,
-                phase: verdict.phaseAfter,
-                counterTestIssued: verdict.counterTestIssued,
-                glancedWeaknessThisRun: verdict.glancedWeaknessThisRun,
-                glancedSnapshot: verdict.glancedSnapshot,
-                notableFailureTurn: verdict.notableFailureTurn,
-                sessionToken: verdict.sessionToken,
                 world: verdict.world ? normalizeWorld(verdict.world) : prev.world,
                 relations: verdict.relations ? normalizeRelations(verdict.relations) : prev.relations,
-                usedVectorsThisRun: [...prev.usedVectorsThisRun, verdict.audit.attackVector],
               }));
-
-              applyOutcomeEffects(
-                currentGuard.id,
-                activeSession.attemptNumber,
-                nextTurn,
-                activeSession.stage,
-                verdict,
-              );
             },
             onCue: (cue) => {
               if (mySeq !== requestSeqRef.current) return;
@@ -448,7 +405,7 @@ export function App() {
         );
 
         if (mySeq !== requestSeqRef.current) return;
-        ensureAttemptPersisted();
+        if (bumpedAttemptOnSuccess) setAttemptNumber(currentGuard.id, activeSession.attemptNumber);
 
         const finalGuardEntry: DialogueEntry = {
           id: streamGuardEntryId,
@@ -494,6 +451,20 @@ export function App() {
             }
           : null;
 
+        const completedHistory = [...historyWithPrisoner, finalGuardEntry, ...(systemEntry ? [systemEntry] : [])];
+        if (
+          currentGuard.id === 'chen' &&
+          response.phaseAfter === 'playing' &&
+          getChenOnboardingProgress(completedHistory).firstOpeningStallTurn === nextTurn
+        ) {
+          completedHistory.push({
+            id: `chen-nudge-${streamGuardEntryId}`,
+            role: 'system',
+            text: `旁注 · ${CHEN_ONBOARDING.nudge}`,
+            turn: nextTurn,
+          });
+        }
+
         setSession((prev) => ({
           ...prev,
           turn: nextTurn,
@@ -508,25 +479,26 @@ export function App() {
           world: finalWorld ?? prev.world,
           relations: finalRelations ?? prev.relations,
           actionLog: finalActionLog ?? prev.actionLog,
-          usedVectorsThisRun: verdictApplied
-            ? prev.usedVectorsThisRun
-            : [...prev.usedVectorsThisRun, response.audit.attackVector],
-          history: [...historyWithPrisoner, finalGuardEntry, ...(systemEntry ? [systemEntry] : [])],
+          usedVectorsThisRun: [...activeSession.usedVectorsThisRun, response.audit.attackVector],
+          history: completedHistory,
         }));
 
         if (response.ending !== undefined) {
           setEnding(response.ending ?? null);
         }
 
-        if (!verdictApplied) {
-          applyOutcomeEffects(
-            currentGuard.id,
-            activeSession.attemptNumber,
-            nextTurn,
-            activeSession.stage,
-            response,
-          );
-        }
+        applyOutcomeEffects(
+          currentGuard.id,
+          activeSession.attemptNumber,
+          nextTurn,
+          activeSession.stage,
+          {
+            ...response,
+            chenStallPoint: currentGuard.id === 'chen' && response.phaseAfter === 'failed'
+              ? getChenStallPoint(completedHistory, response.stageAfter)
+              : undefined,
+          },
+        );
       } catch (err) {
         if (mySeq !== requestSeqRef.current || controller.signal.aborted) {
           return;
@@ -540,6 +512,7 @@ export function App() {
         setSession(previousSession);
         setLatestFailure(previousFailure);
         setDecisiveLine(previousDecisive);
+        setEnding(previousEnding);
       } finally {
         if (mySeq === requestSeqRef.current) {
           abortControllerRef.current = null;
@@ -555,6 +528,7 @@ export function App() {
       currentArchive,
       currentGuard,
       decisiveLine,
+      ending,
       globalEscapedEntries,
       globalEscapedVectors,
       handleRetry,
@@ -567,40 +541,27 @@ export function App() {
     ],
   );
 
-  const customHasCredential =
-    Boolean(persistent.llmSettings.apiKey.trim()) ||
-    (!health?.publicMode && isLocalLoopbackUrl(persistent.llmSettings.baseUrl));
-
-  const customIsReady =
-    persistent.llmSettings.mode === 'custom' &&
-    Boolean(persistent.llmSettings.baseUrl.trim() && persistent.llmSettings.model.trim()) &&
-    customHasCredential;
-
-  const isUsingRealLlm =
-    customIsReady || (persistent.llmSettings.mode === 'auto' && Boolean(health?.serverLlmConfigured));
-
-  const effectiveAutoJudgeMode =
-    persistent.llmSettings.judgeMode === 'auto'
-      ? (health?.serverJudgeMode ?? 'dual')
-      : persistent.llmSettings.judgeMode;
-
-  const engineBadge = (() => {
-    if (persistent.llmSettings.mode === 'local') {
-      return '本地推演模式 · 可在「设定」接入真 AI';
+  const { llmSettings } = persistent;
+  const customHasCredential = Boolean(llmSettings.apiKey.trim()) || (
+    health?.publicMode === false && isLocalLoopbackUrl(llmSettings.baseUrl)
+  );
+  const engineConfig = (() => {
+    if (llmSettings.mode === 'local') return '本地推演（离线，非 AI）';
+    if (llmSettings.mode === 'custom') {
+      return customHasCredential && llmSettings.baseUrl.trim() && llmSettings.model.trim()
+        ? `自定义 AI · ${llmSettings.model}`
+        : '自定义 API 未配齐';
     }
-    if (persistent.llmSettings.mode === 'custom') {
-      if (!customIsReady) {
-        return '自定义 API 尚未填全 Key · 暂以本地推演运行';
-      }
-      const modeLabel = persistent.llmSettings.judgeMode === 'single' ? '单次' : '判演分离';
-      return `AI 裁决 · ${persistent.llmSettings.model}（${modeLabel}）`;
-    }
-    if (health?.serverLlmConfigured) {
-      const modeLabel = effectiveAutoJudgeMode === 'single' ? '单次' : '判演分离';
-      return `AI 裁决 · ${health.serverLlmModel}（${modeLabel}）`;
-    }
-    return '本地推演试玩 · 右上「设定」可秒接 DeepSeek / 豆包 / OpenAI';
+    if (!health) return '自动选择 · 服务端配置未确认';
+    return health.serverLlmConfigured
+      ? `服务端 AI${health.serverLlmModel ? ` · ${health.serverLlmModel}` : ''}`
+      : '服务端未配置 AI · 本地推演';
   })();
+  const lastTurnAudit = findLastTurnAudit(session.history, session.turn);
+  const isUsingRealLlm = !isThinking && (
+    lastTurnAudit?.engine === 'llm-single' || lastTurnAudit?.engine === 'llm-dual'
+  );
+  const engineBadge = describeEngineStatus(lastTurnAudit, isThinking, engineConfig);
 
   const isVoidClosed = currentGuard.id === 'warden0' && session.stage === 0 && session.phase === 'playing';
   const ambientOpacity =
@@ -619,9 +580,19 @@ export function App() {
   const escapedCount = Object.keys(persistent.victoriesByGuard).length;
   const effectiveDecisiveLine =
     decisiveLine ?? (session.phase === 'escaped' ? currentVictory?.decisiveLine : undefined);
-  const effectiveLatestFailure =
-    latestFailure ??
-    (session.phase === 'failed' ? currentArchive[currentArchive.length - 1] : undefined);
+  const lastArchivedFailure = currentArchive.at(-1);
+  const effectiveLatestFailure = session.phase === 'failed'
+    ? latestFailure ?? (lastArchivedFailure?.attemptNumber === session.attemptNumber ? lastArchivedFailure : undefined)
+    : undefined;
+  const isChen = currentGuard.id === 'chen';
+  const chenFailureStallLabel = isChen && session.phase === 'failed'
+    ? getChenStallLabel(effectiveLatestFailure, getChenStallPoint(session.history, session.stage))
+    : undefined;
+  const chenPlaying = isChen && session.phase === 'playing';
+  const chenExampleQuestion = chenPlaying &&
+    getChenOnboardingProgress(session.history).noProgressTurns >= 2
+    ? CHEN_ONBOARDING.exampleQuestion
+    : undefined;
 
   // 行动层：旧存档 / 旧服务端没有这些字段时一律按初始值兜底
   const world = normalizeWorld(session.world);
@@ -672,6 +643,7 @@ export function App() {
       />
 
       <section className="telemetry-rack" aria-label="状态量化与门后世界">
+        {isChen && session.phase === 'playing' && <ChenHandover />}
         <RelationPanel relations={relations} tension={session.suspicion} />
         <WorldBar world={world} turnsLeft={turnsLeft} />
       </section>
@@ -690,6 +662,7 @@ export function App() {
         xrayEnabled={persistent.xrayEnabled}
         showPremise={escapedCount === 0}
         latestFailure={effectiveLatestFailure}
+        chenFailureStallLabel={chenFailureStallLabel}
         decisiveLine={effectiveDecisiveLine}
         ending={ending}
         actionLog={actionLog}
@@ -708,6 +681,8 @@ export function App() {
         isTyping={isGuardTyping}
         errorMessage={errorMessage}
         engineBadge={engineBadge}
+        canAskFirst={chenPlaying && session.stage === 0}
+        exampleQuestion={chenExampleQuestion}
         onSubmitSpeech={handleSubmitSpeech}
         onQuickContinue={handleQuickContinue}
         onSkipTyping={handleSkipTyping}

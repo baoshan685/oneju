@@ -129,6 +129,10 @@ export interface TurnAudit {
   repeatedBurnedTactic: boolean;
   sameRunRepeat?: boolean;
   matchedBurnedTactic?: string;
+  /** 由规则核对的既往失败记录，不是守卫自由生成的引文。 */
+  memoryReference?: { archiveId: string; attemptNumber: number; quote: string };
+  /** 仅在叙述完成后回传实际叙述来源。 */
+  actorSource?: 'llm' | 'local-fallback' | 'local-script';
   llmProposedDelta: number;
   clampedDelta: number;
   clampReason?: string;
@@ -174,6 +178,8 @@ export interface FailureArchiveEntry {
   keyQuote: string;
   failureReason: string;
   glancedHint?: string;
+  /** 服务端签发；旧版墙上刻痕仍可展示，但不作为老陈的规则证据。 */
+  memoryReceipt?: string;
 }
 
 export interface VictoryDossier {

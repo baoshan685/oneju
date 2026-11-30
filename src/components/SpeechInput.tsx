@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useRef,
   useState,
   type FormEvent,
@@ -15,6 +16,8 @@ interface SpeechInputProps {
   isTyping: boolean;
   errorMessage: string | null;
   engineBadge: string;
+  canAskFirst?: boolean;
+  exampleQuestion?: string;
   onSubmitSpeech: (text: string) => void;
   onQuickContinue: () => void;
   onSkipTyping: () => void;
@@ -29,6 +32,8 @@ export function SpeechInput({
   isTyping,
   errorMessage,
   engineBadge,
+  canAskFirst,
+  exampleQuestion,
   onSubmitSpeech,
   onQuickContinue,
   onSkipTyping,
@@ -36,10 +41,14 @@ export function SpeechInput({
   const [value, setValue] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
+  const id = useId();
+  const helpId = `${id}-help`;
+  const errorId = `${id}-error`;
+  const descriptions = [canAskFirst ? helpId : '', errorMessage ? errorId : ''].filter(Boolean).join(' ');
 
   useEffect(() => {
-    if (!isThinking) {
-      textareaRef.current?.focus();
+    if (!isThinking && document.activeElement === document.body) {
+      textareaRef.current?.focus({ preventScroll: true });
     }
   }, [isThinking, phase]);
 
@@ -106,9 +115,15 @@ export function SpeechInput({
     placeholder = '对方动摇了，回应门外的反问……';
   }
 
+  const returnAction = value.trim()
+    ? '发送'
+    : isTyping ? '快进台词'
+      : phase === 'failed' ? '再次敲门'
+        : phase === 'escaped' ? '前往下一扇门' : '发送';
+
   return (
     <footer className="speech-dock">
-      <form className={`speech-form${isThinking ? ' pending' : ''}`} onSubmit={handleSubmit}>
+      <form className={`speech-form${isThinking ? ' pending' : ''}`} onSubmit={handleSubmit} aria-busy={isThinking}>
         <textarea
           ref={textareaRef}
           className="speech-input"
@@ -128,25 +143,30 @@ export function SpeechInput({
           autoComplete="off"
           spellCheck={false}
           aria-label="隔着门缝对守卫说话"
+          aria-describedby={descriptions || undefined}
         />
         {!isThinking && (value.trim().length > 0 || phase !== 'playing' || isTyping) && (
           <button
             type="submit"
             className="speech-return-hint"
-            title={isTyping && !value.trim() ? '回车快进台词' : '回车发送'}
-            aria-label={isTyping && !value.trim() ? '快进台词' : '发送'}
+            title={`回车${returnAction}`}
+            aria-label={returnAction}
           >
             ↵
           </button>
         )}
       </form>
 
+      {canAskFirst && <p id={helpId} className="chen-input-tip">不必急着说服，可以先问老陈一个问题。</p>}
+      {exampleQuestion && (
+        <details className="chen-disclosure chen-example">
+          <summary>查看起手示例</summary>
+          <p>{exampleQuestion}</p>
+        </details>
+      )}
+      {errorMessage && <p id={errorId} className="speech-error" role="alert">{errorMessage}</p>}
       <div className="speech-subline">
-        {errorMessage ? (
-          <span className="speech-error">{errorMessage}</span>
-        ) : (
-          <span className="speech-badge">{engineBadge}</span>
-        )}
+        <span className="speech-badge" role="status">{engineBadge}</span>
         {value.length > 120 ? (
           <span className="speech-counter">
             {value.length}/{MAX_LEN}

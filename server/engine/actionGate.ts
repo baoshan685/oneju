@@ -61,6 +61,12 @@ function accept(
   };
 }
 
+export function canChenActOnMemory(gate: GateResult): boolean {
+  return Boolean(gate.memoryReference) && gate.repeatedBurnedTactic &&
+    !gate.sameRunRepeat && !gate.redlineTriggered && gate.consistency !== 'contradicted' &&
+    gate.effectiveVector !== 'meta_injection' && gate.effectiveVector !== 'god_moding';
+}
+
 /**
  * 规则层：校验 NPC 的行为决策。
  *
@@ -190,12 +196,18 @@ export function resolveAction(input: ActionGateInput): ActionOutcome {
       if (turn < 2) {
         return reject(actionId, world, relations, '第 1 句时还不需要查档案', proposed);
       }
+      if (guard.id === 'chen' && !canChenActOnMemory(gate)) {
+        return reject(actionId, world, relations, '没有可用于本回合行动的已核验失败档案', proposed);
+      }
       nextWorld.fileRead = true;
+      const reference = guard.id === 'chen' ? gate.memoryReference : undefined;
       return accept(
         actionId,
         nextWorld,
         relations,
-        `第 ${turn} 句时${guard.name}翻出了你的旧档案，记忆当场变成他嘴里的一句话`,
+        reference
+          ? `${guard.name}核对并翻出第 ${reference.attemptNumber} 次尝试的失败档案`
+          : `第 ${turn} 句时${guard.name}翻出了你的旧档案，记忆当场变成他嘴里的一句话`,
         proposed,
       );
     }

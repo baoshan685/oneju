@@ -8,6 +8,7 @@ import type {
   GuardProfile,
   TurnAudit,
 } from '../../shared/types';
+import { describeTurnEngine } from '../state/turnEngine';
 import { ENGINE_LABELS } from './JudgeXRayPanel';
 
 interface VerdictEpilogueProps {
@@ -17,6 +18,7 @@ interface VerdictEpilogueProps {
   turnsTaken: number;
   lastAudit?: TurnAudit;
   latestFailure?: FailureArchiveEntry;
+  chenFailureStallLabel?: string;
   decisiveLine?: string;
   /** 服务端按「关系值 + 世界状态」阈值给出的差异化结局 */
   ending?: Ending | null;
@@ -58,6 +60,7 @@ export function VerdictEpilogue({
   turnsTaken,
   lastAudit,
   latestFailure,
+  chenFailureStallLabel,
   decisiveLine,
   ending,
   xrayEnabled,
@@ -74,7 +77,7 @@ export function VerdictEpilogue({
   const nextGuard = currentIdx >= 0 && currentIdx < GUARDS.length - 1 ? GUARDS[currentIdx + 1] : null;
 
   const engineLine = lastAudit
-    ? `裁决引擎：${ENGINE_LABELS[lastAudit.engine]} · ${lastAudit.model}`
+    ? `裁决引擎：${describeTurnEngine(lastAudit)}`
     : '';
 
   const handleCopyDossier = async () => {
@@ -198,6 +201,11 @@ export function VerdictEpilogue({
           {latestFailure.glancedHint && (
             <div style={{ color: 'var(--ink-muted)', fontStyle: 'italic' }}>
               {latestFailure.glancedHint}
+            </div>
+          )}
+          {chenFailureStallLabel && (
+            <div style={{ color: 'rgba(217, 182, 117, 0.88)', fontSize: '12px', letterSpacing: '0.06em' }}>
+              卡点：{chenFailureStallLabel}
             </div>
           )}
           <div style={{ color: 'rgba(196, 102, 92, 0.85)', fontSize: '12.5px' }}>

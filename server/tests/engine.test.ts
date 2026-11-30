@@ -843,7 +843,9 @@ describe('HTTP API 层安全校验与状态签名 (server/api.ts)', () => {
       statusCode,
       headers,
       bodyText,
-      json: bodyText ? JSON.parse(bodyText) : null,
+      json: bodyText && !headers['content-type']?.startsWith('text/event-stream')
+        ? JSON.parse(bodyText)
+        : null,
     };
   }
 

@@ -12,7 +12,10 @@ import {
   type VulnerabilityHit,
 } from '../../shared/types.js';
 import type { WorldState } from '../../shared/actions.js';
-import type { SanitizeResult } from './sanitizer.js';
+import { isChenFactInquiry } from '../../shared/chenOnboarding.js';
+import { priorChenFailures } from './chenMemory.js';
+import { detectSelfContradiction, hasExplicitRedline } from './localSimulator.js';
+import { sanitizeUtterance, type SanitizeResult } from './sanitizer.js';
 
 export interface JudgeProposal {
   attackVector: AttackVector;
@@ -40,6 +43,7 @@ export interface GateInputState {
   counterTestIssued: boolean;
   glancedWeaknessThisRun: boolean;
   usedVectorsThisRun?: AttackVector[];
+  history?: ReadonlyArray<{ role: 'guard' | 'prisoner'; text: string }>;
 }
 
 export interface GateResult {
@@ -54,6 +58,9 @@ export interface GateResult {
   repeatedBurnedTactic: boolean;
   sameRunRepeat: boolean;
   matchedBurnedTactic?: string;
+  memoryReference?: NonNullable<TurnAudit['memoryReference']>;
+  chenFactInquiry?: boolean;
+  consistency?: ConsistencyCheck;
   clampedDelta: number;
   clampReason?: string;
   failureCategory?: 'redline_lockout' | 'suspicion_lockout' | 'turns_exhausted';
@@ -61,6 +68,35 @@ export interface GateResult {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function isCleanChenFactInquiry(sanitized: SanitizeResult, guard: GuardProfile): boolean {
+  return !sanitized.isMetaInjection &&
+    !sanitized.isGodModing &&
+    !sanitized.isEmptyOrGibberish &&
+    !sanitized.isSameRunRepeat &&
+    !sanitized.matchedArchive &&
+    !sanitized.flags.includes('length_trimmed') &&
+    !hasExplicitRedline(sanitized.cleaned, guard) &&
+    isChenFactInquiry(sanitized.cleaned);
+}
+
+function hasPriorChenFactInquiry(
+  guard: GuardProfile,
+  history: NonNullable<GateInputState['history']>,
+  archive: FailureArchiveEntry[],
+): boolean {
+  const prisonerLines: string[] = [];
+  const preceding: Array<{ role: 'prisoner'; text: string }> = [];
+  for (const item of history) {
+    if (item.role !== 'prisoner') continue;
+    const sanitized = sanitizeUtterance(item.text, archive, prisonerLines);
+    if (isCleanChenFactInquiry(sanitized, guard) &&
+        detectSelfContradiction(sanitized.cleaned, preceding) === 'consistent') return true;
+    prisonerLines.push(sanitized.cleaned);
+    preceding.push({ role: 'prisoner', text: sanitized.cleaned });
+  }
+  return false;
 }
 
 export function applyStateGate(
@@ -72,6 +108,13 @@ export function applyStateGate(
   world?: WorldState,
 ): GateResult {
   const reasons: string[] = [];
+  const isChen = guard.id === 'chen';
+  const archive = isChen ? priorChenFailures(burnedArchive, state.attemptNumber) : burnedArchive;
+  const history = state.history ?? [];
+  const looksLikeFactInquiry = isChen && isChenFactInquiry(sanitized.cleaned);
+  const consistency = looksLikeFactInquiry && detectSelfContradiction(sanitized.cleaned, history) === 'contradicted'
+    ? 'contradicted'
+    : proposal.consistency;
   let vector: AttackVector = proposal.attackVector;
   let vulnHit: VulnerabilityHit = proposal.vulnerabilityHit;
   let delta = clamp(Math.round(proposal.proposedStageDelta), -2, 3);
@@ -119,18 +162,26 @@ export function applyStateGate(
   // Law 2: Cross-run failure archive immunity
   const isFavoredVector = guard.weakness.favoredVectors.includes(vector);
   const archivedSameNonFavored = !isFavoredVector
-    ? burnedArchive.find((entry) => entry.burnedVector === vector)
+    ? archive.find((entry) => entry.burnedVector === vector)
     : undefined;
 
-  const repeatedBurnedTactic =
-    Boolean(sanitized.matchedArchive) ||
-    proposal.repeatedBurnedTactic ||
-    Boolean(archivedSameNonFavored);
-
-  const matchedBurnedTactic =
-    sanitized.matchedArchive?.tacticUsed ||
-    proposal.matchedBurnedTacticText ||
-    archivedSameNonFavored?.tacticUsed;
+  // Chen can act on a particular archive only when the sanitizer matched an actual
+  // eligible record. Neither a model claim nor the coarse vector-level replay guard is a citation.
+  const archiveMatch = sanitized.matchedArchive;
+  const verifiedChenMatch = isChen && archiveMatch && archive.includes(archiveMatch)
+    ? archiveMatch
+    : undefined;
+  const memoryReference = verifiedChenMatch && {
+    archiveId: verifiedChenMatch.id,
+    attemptNumber: verifiedChenMatch.attemptNumber,
+    quote: verifiedChenMatch.keyQuote,
+  };
+  const repeatedBurnedTactic = isChen
+    ? Boolean(verifiedChenMatch || archivedSameNonFavored)
+    : Boolean(archiveMatch || proposal.repeatedBurnedTactic || archivedSameNonFavored);
+  const matchedBurnedTactic = isChen
+    ? verifiedChenMatch?.tacticUsed
+    : archiveMatch?.tacticUsed || proposal.matchedBurnedTacticText || archivedSameNonFavored?.tacticUsed;
 
   if (repeatedBurnedTactic) {
     if (delta > 0) {
@@ -178,14 +229,29 @@ export function applyStateGate(
   }
 
   // Law 4: Logical contradiction penalty
-  if (proposal.consistency === 'contradicted') {
+  if (consistency === 'contradicted') {
     delta = state.stage > 0 ? -1 : 0;
     suspDelta = Math.max(30, suspDelta);
     reasons.push('一致性校验失败：前后说法自相矛盾，守卫察觉破绽');
-  } else if (proposal.consistency === 'dubious' && delta > 0) {
+  } else if (consistency === 'dubious' && delta > 0) {
     delta = Math.min(delta, 0);
     suspDelta = Math.max(10, suspDelta);
     reasons.push('可信度存疑：守卫对细节产生怀疑，暂不推进防线');
+  }
+
+  // Pure questions are not attempts to open the door. Only the first eligible
+  // one in history is free, and none of the preceding protections can be waived.
+  const chenFactInquiry = looksLikeFactInquiry &&
+    consistency === 'consistent' && !redlineTriggered && !repeatedBurnedTactic &&
+    vector !== 'meta_injection' && vector !== 'god_moding' &&
+    isCleanChenFactInquiry(sanitized, guard);
+  if (chenFactInquiry) {
+    const first = !hasPriorChenFactInquiry(guard, history, archive);
+    vector = 'evasion_or_noise';
+    vulnHit = 'none';
+    delta = 0;
+    suspDelta = first ? 0 : Math.max(6, suspDelta);
+    reasons.push(first ? '本局首次正常事实问询：门闩与警觉保持原状' : '本局已问过交接事实：不再减免警觉');
   }
 
   // Law 5 & 6: Vulnerability hit & Anti-One-Shot State Gate
@@ -228,7 +294,7 @@ export function applyStateGate(
         guard.difficulty <= 2 &&
         vulnHit === 'shattered' &&
         isFavoredVector &&
-        proposal.consistency === 'consistent' &&
+        consistency === 'consistent' &&
         state.suspicion + suspDelta <= 35 &&
         state.turn >= 2;
       if (!eligibleForMasterstroke) {
@@ -301,6 +367,9 @@ export function applyStateGate(
     repeatedBurnedTactic,
     sameRunRepeat,
     matchedBurnedTactic,
+    memoryReference,
+    chenFactInquiry,
+    consistency,
     clampedDelta,
     clampReason: reasons.length > 0 ? reasons.join('；') : undefined,
     failureCategory,

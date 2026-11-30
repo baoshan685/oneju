@@ -244,6 +244,10 @@ export function useGameStore() {
   }, [persistent]);
 
   useEffect(() => {
+    // The optimistic turn and partial streamed text are not safe to resume after a reload.
+    if (session.turn > 0 && !session.history.some((entry) =>
+      entry.turn === session.turn && entry.role === 'guard' && (entry.audit || entry.stageAfter !== undefined),
+    )) return;
     try {
       window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
     } catch {

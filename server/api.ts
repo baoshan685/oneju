@@ -14,6 +14,7 @@ import {
 } from '../shared/actions.js';
 import type {
   DefenseStage,
+  FailureArchiveEntry,
   HealthResponse,
   TurnRequestPayload,
   TurnResponsePayload,
@@ -41,7 +42,7 @@ function getSessionSecret(): string {
   return process.env.SESSION_SECRET?.trim() || PROCESS_SESSION_KEY;
 }
 
-export function signSessionState(params: {
+interface SessionStateToSign {
   guardId: string;
   attemptNumber: number;
   turn: number;
@@ -50,7 +51,10 @@ export function signSessionState(params: {
   counterTestIssued: boolean;
   world?: WorldState;
   relations?: RelationState;
-}): string {
+  chenEvidence?: string;
+}
+
+export function signSessionState(params: SessionStateToSign): string {
   const w: WorldState = { ...INITIAL_WORLD, ...(params.world ?? {}) };
   const r: RelationState = { ...INITIAL_RELATIONS, ...(params.relations ?? {}) };
   // 行动层的世界状态与多维关系值一并签名：门闩数、观察口、增援、档案、递物，
@@ -70,27 +74,58 @@ export function signSessionState(params: {
     `t${clampRelation(r.trust)}`,
     `d${clampRelation(r.debt)}`,
   ].join('|');
-  return crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
+  return hmac(params.chenEvidence === undefined ? payload : `${payload}|chen-v2|${params.chenEvidence}`);
 }
 
-function verifySessionToken(
-  token: string,
-  expected: {
-    guardId: string;
-    attemptNumber: number;
-    turn: number;
-    stage: number;
-    suspicion: number;
-    counterTestIssued: boolean;
-    world?: WorldState;
-    relations?: RelationState;
-  },
-): boolean {
-  const expectedSig = signSessionState(expected);
-  const a = Buffer.from(token);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+function hmac(data: string): string {
+  return crypto.createHmac('sha256', getSessionSecret()).update(data).digest('base64url');
+}
+
+function signatureMatches(token: unknown, expected: string): boolean {
+  return typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token) &&
+    crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected));
+}
+
+function verifySessionToken(token: string, expected: SessionStateToSign): boolean {
+  return signatureMatches(token, signSessionState(expected));
+}
+
+function failureReceipt(entry: FailureArchiveEntry): string {
+  return hmac(JSON.stringify([
+    'oneju:failure-memory:v1', entry.id, entry.guardId, entry.attemptNumber, entry.timestamp,
+    entry.burnedVector, entry.burnedVectorLabel, entry.tacticUsed, entry.keyQuote,
+    entry.failureReason, entry.glancedHint ?? null,
+  ]));
+}
+
+function verifiedChenArchive(entries: FailureArchiveEntry[], attemptNumber: number): FailureArchiveEntry[] {
+  return entries.filter((entry) => entry && entry.guardId === 'chen' &&
+    Number.isSafeInteger(entry.attemptNumber) && entry.attemptNumber > 0 &&
+    entry.attemptNumber < attemptNumber && typeof entry.keyQuote === 'string' &&
+    typeof entry.memoryReceipt === 'string' && signatureMatches(entry.memoryReceipt, failureReceipt(entry)));
+}
+
+function chenTurnEvidence(
+  history: TurnRequestPayload['state']['history'],
+  archive: FailureArchiveEntry[],
+  state: Pick<TurnRequestPayload['state'], 'notableFailureTurn' | 'glancedSnapshot' | 'glancedWeaknessThisRun'>,
+  usedVectors: TurnRequestPayload['state']['usedVectorsThisRun'],
+  actionLog: ActionLogEntry[],
+  utterance?: string,
+): string {
+  const lines = history.filter((entry) => entry.role === 'prisoner').map((entry) => entry.text);
+  if (utterance !== undefined) lines.push(utterance.slice(0, 300));
+  const notable = state.notableFailureTurn;
+  const glance = state.glancedSnapshot;
+  return JSON.stringify([
+    lines,
+    archive.map((entry) => entry.memoryReceipt),
+    usedVectors.slice(-12),
+    normalizeActionLog(actionLog),
+    Boolean(state.glancedWeaknessThisRun),
+    notable ? [notable.vector, notable.tactic, notable.quote, notable.suspicionDelta, notable.redlineTriggered] : null,
+    glance ? [glance.tactic, glance.quote] : null,
+  ]);
 }
 
 // Lightweight sliding-window IP rate limiter
@@ -243,7 +278,10 @@ function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPa
   const turn = Math.floor(Number(raw.state.turn));
   const stage = Math.floor(Number(raw.state.stage));
   const suspicion = Math.floor(Number(raw.state.suspicion));
-  const attemptNumber = Math.max(1, Math.floor(Number(raw.state.attemptNumber) || 1));
+  const attemptNumber = Number(raw.state.attemptNumber ?? 1);
+  if (!Number.isSafeInteger(attemptNumber) || attemptNumber < 1) {
+    throw new HttpError(400, '非法的尝试编号');
+  }
 
   if (!Number.isFinite(turn) || turn < 1 || turn > guard.maxTurns) {
     throw new HttpError(400, `非法的回合编号：${raw.state.turn}`);
@@ -262,33 +300,12 @@ function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPa
 
   // Verify HMAC session token whenever provided (or always if ONEJU_STRICT_SESSION=true)
   // 世界状态与多维关系值也要先规整，才能参与签名校验
-  const safeWorld = normalizeWorld(raw.state.world);
-  const safeRelations = normalizeRelations(raw.state.relations);
-  const safeActionLog = normalizeActionLog(raw.state.actionLog);
-
-  const token = typeof raw.state.sessionToken === 'string' ? raw.state.sessionToken.trim() : '';
-  if (turn > 1) {
-    if (token) {
-      const valid = verifySessionToken(token, {
-        guardId: guard.id,
-        attemptNumber,
-        turn: turn - 1,
-        stage,
-        suspicion,
-        counterTestIssued: Boolean(raw.state.counterTestIssued),
-        world: safeWorld,
-        relations: safeRelations,
-      });
-      if (!valid) {
-        throw new HttpError(400, '对局状态签名校验失败，请重新敲门开始本轮对话');
-      }
-    } else if (process.env.ONEJU_STRICT_SESSION === 'true') {
-      throw new HttpError(400, '缺少对局状态签名（ONEJU_STRICT_SESSION=true）');
-    }
-  }
+  const safeWorld = turn === 1 ? { ...INITIAL_WORLD } : normalizeWorld(raw.state.world);
+  const safeRelations = turn === 1 ? { ...INITIAL_RELATIONS } : normalizeRelations(raw.state.relations);
+  const safeActionLog = turn === 1 ? [] : normalizeActionLog(raw.state.actionLog);
 
   // Cap history and burnedArchive to prevent prompt-bloat / token-drain attacks
-  const safeHistory = Array.isArray(raw.state.history)
+  const safeHistory = turn === 1 && guard.id === 'chen' ? [] : Array.isArray(raw.state.history)
     ? raw.state.history
         .slice(-16)
         .filter(
@@ -304,10 +321,35 @@ function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPa
         }))
     : [];
 
-  const safeArchive = Array.isArray(raw.burnedArchive) ? raw.burnedArchive.slice(-12) : [];
-  const safeUsedVectors = Array.isArray(raw.state.usedVectorsThisRun)
+  const receivedArchive = Array.isArray(raw.burnedArchive) ? raw.burnedArchive.slice(-12) : [];
+  const safeArchive = guard.id === 'chen' ? verifiedChenArchive(receivedArchive, attemptNumber) : receivedArchive;
+  const safeUsedVectors = turn > 1 && Array.isArray(raw.state.usedVectorsThisRun)
     ? raw.state.usedVectorsThisRun.slice(-12)
     : [];
+  const counterTestIssued = Boolean(raw.state.counterTestIssued);
+  const token = typeof raw.state.sessionToken === 'string' ? raw.state.sessionToken.trim() : '';
+  if (turn > 1) {
+    if (token) {
+      const valid = verifySessionToken(token, {
+        guardId: guard.id,
+        attemptNumber,
+        turn: turn - 1,
+        stage,
+        suspicion,
+        counterTestIssued,
+        world: safeWorld,
+        relations: safeRelations,
+        chenEvidence: guard.id === 'chen'
+          ? chenTurnEvidence(safeHistory, safeArchive, raw.state, safeUsedVectors, safeActionLog)
+          : undefined,
+      });
+      if (!valid) {
+        throw new HttpError(400, '对局状态签名校验失败，请重新敲门开始本轮对话');
+      }
+    } else if (guard.id === 'chen' || process.env.ONEJU_STRICT_SESSION === 'true') {
+      throw new HttpError(400, '缺少对局状态签名，请重新敲门');
+    }
+  }
 
   return {
     ...raw,
@@ -317,8 +359,10 @@ function validateAndNormalizeTurnPayload(raw: TurnRequestPayload): TurnRequestPa
       turn,
       stage: stage as DefenseStage,
       suspicion,
-      counterTestIssued: Boolean(raw.state.counterTestIssued),
-      glancedWeaknessThisRun: Boolean(raw.state.glancedWeaknessThisRun),
+      counterTestIssued,
+      glancedWeaknessThisRun: turn > 1 && Boolean(raw.state.glancedWeaknessThisRun),
+      glancedSnapshot: turn > 1 ? raw.state.glancedSnapshot : undefined,
+      notableFailureTurn: turn > 1 ? raw.state.notableFailureTurn : undefined,
       usedVectorsThisRun: safeUsedVectors,
       world: safeWorld,
       relations: safeRelations,
@@ -339,6 +383,11 @@ function buildTokenForResponse(
   payload: TurnRequestPayload,
   response: TurnResponsePayload,
 ): string | undefined {
+  // This callback runs before SSE verdict/done as well as for JSON responses.
+  if (response.newFailureArchive?.guardId === 'chen') {
+    const entry = response.newFailureArchive;
+    entry.memoryReceipt = failureReceipt(entry);
+  }
   if (response.phaseAfter !== 'playing') return undefined;
   return signSessionState({
     guardId: payload.guardId,
@@ -349,6 +398,16 @@ function buildTokenForResponse(
     counterTestIssued: response.counterTestIssued,
     world: response.world,
     relations: response.relations,
+    chenEvidence: payload.guardId === 'chen'
+      ? chenTurnEvidence(
+          payload.state.history,
+          payload.burnedArchive,
+          response,
+          [...payload.state.usedVectorsThisRun, response.audit.attackVector],
+          response.actionLog ?? [],
+          payload.utterance,
+        )
+      : undefined,
   });
 }
 

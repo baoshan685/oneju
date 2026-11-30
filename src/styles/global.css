@@ -1947,3 +1947,52 @@ a:focus-visible {
     gap: 10px;
   }
 }
+
+/* ---- 一号门交接单：新手引导，不抢屏 ---- */
+.chen-handover {
+  border: 1px solid var(--hairline);
+  background: rgba(255, 255, 255, 0.014);
+  padding: 8px 12px;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+}
+
+.chen-handover summary {
+  cursor: pointer;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--ink-muted);
+  user-select: none;
+}
+
+.chen-handover summary:hover {
+  color: var(--ink-soft);
+}
+
+.chen-handover p {
+  margin: 6px 0 4px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: rgba(234, 228, 216, 0.52);
+}
+
+.chen-handover dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 4px 0 0;
+}
+
+.chen-handover dt {
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  color: var(--ink-muted);
+}
+
+.chen-handover dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: rgba(217, 182, 117, 0.88);
+}
