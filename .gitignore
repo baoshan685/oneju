@@ -7,6 +7,6 @@ dist/
 Thumbs.db
 
 # local screenshots and throwaway scripts (not published)
-.shots/
+.shots*/
 .tmp-*.cjs
 .tmp-server-*.log
